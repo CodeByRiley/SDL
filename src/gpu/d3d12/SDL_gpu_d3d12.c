@@ -5040,6 +5040,31 @@ static void D3D12_INTERNAL_SetGPUDescriptorHeaps(D3D12CommandBuffer *commandBuff
         commandBuffer->graphicsCommandList,
         2,
         heaps);
+
+    // Switching either heap invalidates every graphics and compute descriptor table.
+    commandBuffer->needVertexSamplerBind = true;
+    commandBuffer->needVertexStorageTextureBind = true;
+    commandBuffer->needVertexStorageBufferBind = true;
+    commandBuffer->needFragmentSamplerBind = true;
+    commandBuffer->needFragmentStorageTextureBind = true;
+    commandBuffer->needFragmentStorageBufferBind = true;
+    commandBuffer->needComputeSamplerBind = true;
+    commandBuffer->needComputeReadOnlyStorageTextureBind = true;
+    commandBuffer->needComputeReadOnlyStorageBufferBind = true;
+}
+
+// Reserve all tables for one draw/dispatch before writing any of them. Rolling
+// over halfway through would invalidate tables already emitted for that operation.
+static void D3D12_INTERNAL_EnsureGPUDescriptorSpace(
+    D3D12CommandBuffer *commandBuffer, Uint32 samplers, Uint32 views)
+{
+    D3D12DescriptorHeap *viewHeap = commandBuffer->gpuDescriptorHeaps[0];
+    D3D12DescriptorHeap *samplerHeap = commandBuffer->gpuDescriptorHeaps[1];
+    if (viewHeap == NULL || samplerHeap == NULL ||
+        views > viewHeap->maxDescriptors - viewHeap->currentDescriptorIndex ||
+        samplers > samplerHeap->maxDescriptors - samplerHeap->currentDescriptorIndex) {
+        D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
+    }
 }
 
 static void D3D12_INTERNAL_WriteGPUDescriptors(
@@ -5052,14 +5077,10 @@ static void D3D12_INTERNAL_WriteGPUDescriptors(
     D3D12DescriptorHeap *heap;
     D3D12_CPU_DESCRIPTOR_HANDLE gpuHeapCpuHandle;
 
-    /* Descriptor overflow, acquire new heaps */
-    if (commandBuffer->gpuDescriptorHeaps[heapType]->currentDescriptorIndex >= commandBuffer->gpuDescriptorHeaps[heapType]->maxDescriptors) {
-        D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
-    }
-
+    // Space for the complete operation was reserved before any table was written.
     heap = commandBuffer->gpuDescriptorHeaps[heapType];
+    SDL_assert(resourceHandleCount <= heap->maxDescriptors - heap->currentDescriptorIndex);
 
-    // FIXME: need to error on overflow
     gpuHeapCpuHandle.ptr = heap->descriptorHeapCPUStart.ptr + (heap->currentDescriptorIndex * heap->descriptorSize);
     gpuBaseDescriptor->ptr = heap->descriptorHeapGPUStart.ptr + (heap->currentDescriptorIndex * heap->descriptorSize);
 
@@ -5085,10 +5106,12 @@ static void D3D12_INTERNAL_BindGraphicsResources(
 {
     D3D12GraphicsPipeline *graphicsPipeline = commandBuffer->currentGraphicsPipeline;
 
-    /* Acquire GPU descriptor heaps if we haven't yet */
-    if (commandBuffer->gpuDescriptorHeaps[0] == NULL) {
-        D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
-    }
+    Uint32 samplers = graphicsPipeline->header.num_vertex_samplers + graphicsPipeline->header.num_fragment_samplers;
+    Uint32 views = samplers + graphicsPipeline->header.num_vertex_storage_textures +
+                   graphicsPipeline->header.num_vertex_storage_buffers +
+                   graphicsPipeline->header.num_fragment_storage_textures +
+                   graphicsPipeline->header.num_fragment_storage_buffers;
+    D3D12_INTERNAL_EnsureGPUDescriptorSpace(commandBuffer, samplers, views);
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpuHandles[MAX_TEXTURE_SAMPLERS_PER_STAGE];
     D3D12_GPU_DESCRIPTOR_HANDLE gpuDescriptorHandle;
@@ -5523,14 +5546,7 @@ static void D3D12_BindComputePipeline(
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
 
-    /* Acquire GPU descriptor heaps if we haven't yet */
-    if (d3d12CommandBuffer->gpuDescriptorHeaps[0] == NULL) {
-        D3D12_INTERNAL_SetGPUDescriptorHeaps(d3d12CommandBuffer);
-    }
-
     D3D12ComputePipeline *pipeline = (D3D12ComputePipeline *)computePipeline;
-    D3D12_CPU_DESCRIPTOR_HANDLE cpuHandles[MAX_TEXTURE_SAMPLERS_PER_STAGE];
-    D3D12_GPU_DESCRIPTOR_HANDLE gpuDescriptorHandle;
 
     ID3D12GraphicsCommandList_SetPipelineState(
         d3d12CommandBuffer->graphicsCommandList,
@@ -5559,42 +5575,7 @@ static void D3D12_BindComputePipeline(
 
     D3D12_INTERNAL_TrackComputePipeline(d3d12CommandBuffer, pipeline);
 
-    // Bind write-only resources after setting root signature
-    if (pipeline->header.numReadWriteStorageTextures > 0) {
-        for (Uint32 i = 0; i < pipeline->header.numReadWriteStorageTextures; i += 1) {
-            cpuHandles[i] = d3d12CommandBuffer->computeReadWriteStorageTextureDescriptorHandles[i];
-        }
 
-        D3D12_INTERNAL_WriteGPUDescriptors(
-            d3d12CommandBuffer,
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            cpuHandles,
-            d3d12CommandBuffer->computeReadWriteStorageTextureSubresourceCount,
-            &gpuDescriptorHandle);
-
-        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
-            d3d12CommandBuffer->graphicsCommandList,
-            d3d12CommandBuffer->currentComputePipeline->rootSignature->readWriteStorageTextureRootIndex,
-            gpuDescriptorHandle);
-    }
-
-    if (pipeline->header.numReadWriteStorageBuffers > 0) {
-        for (Uint32 i = 0; i < pipeline->header.numReadWriteStorageBuffers; i += 1) {
-            cpuHandles[i] = d3d12CommandBuffer->computeReadWriteStorageBufferDescriptorHandles[i];
-        }
-
-        D3D12_INTERNAL_WriteGPUDescriptors(
-            d3d12CommandBuffer,
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            cpuHandles,
-            d3d12CommandBuffer->computeReadWriteStorageBufferCount,
-            &gpuDescriptorHandle);
-
-        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
-            d3d12CommandBuffer->graphicsCommandList,
-            d3d12CommandBuffer->currentComputePipeline->rootSignature->readWriteStorageBufferRootIndex,
-            gpuDescriptorHandle);
-    }
 }
 
 static void D3D12_BindComputeSamplers(
@@ -5725,13 +5706,52 @@ static void D3D12_INTERNAL_BindComputeResources(
 {
     D3D12ComputePipeline *computePipeline = commandBuffer->currentComputePipeline;
 
-    /* Acquire GPU descriptor heaps if we haven't yet */
-    if (commandBuffer->gpuDescriptorHeaps[0] == NULL) {
-        D3D12_INTERNAL_SetGPUDescriptorHeaps(commandBuffer);
-    }
+    Uint32 samplers = computePipeline->header.numSamplers;
+    Uint32 views = samplers + computePipeline->header.numReadonlyStorageTextures +
+                   computePipeline->header.numReadonlyStorageBuffers +
+                   commandBuffer->computeReadWriteStorageTextureSubresourceCount +
+                   commandBuffer->computeReadWriteStorageBufferCount;
+    D3D12_INTERNAL_EnsureGPUDescriptorSpace(commandBuffer, samplers, views);
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpuHandles[MAX_TEXTURE_SAMPLERS_PER_STAGE];
     D3D12_GPU_DESCRIPTOR_HANDLE gpuDescriptorHandle;
+
+    // Bind write-only resources after setting root signature
+    if (computePipeline->header.numReadWriteStorageTextures > 0) {
+        for (Uint32 i = 0; i < computePipeline->header.numReadWriteStorageTextures; i += 1) {
+            cpuHandles[i] = commandBuffer->computeReadWriteStorageTextureDescriptorHandles[i];
+        }
+
+        D3D12_INTERNAL_WriteGPUDescriptors(
+            commandBuffer,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            cpuHandles,
+            commandBuffer->computeReadWriteStorageTextureSubresourceCount,
+            &gpuDescriptorHandle);
+
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
+            commandBuffer->graphicsCommandList,
+            commandBuffer->currentComputePipeline->rootSignature->readWriteStorageTextureRootIndex,
+            gpuDescriptorHandle);
+    }
+
+    if (computePipeline->header.numReadWriteStorageBuffers > 0) {
+        for (Uint32 i = 0; i < computePipeline->header.numReadWriteStorageBuffers; i += 1) {
+            cpuHandles[i] = commandBuffer->computeReadWriteStorageBufferDescriptorHandles[i];
+        }
+
+        D3D12_INTERNAL_WriteGPUDescriptors(
+            commandBuffer,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            cpuHandles,
+            commandBuffer->computeReadWriteStorageBufferCount,
+            &gpuDescriptorHandle);
+
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(
+            commandBuffer->graphicsCommandList,
+            commandBuffer->currentComputePipeline->rootSignature->readWriteStorageBufferRootIndex,
+            gpuDescriptorHandle);
+    }
 
     if (commandBuffer->needComputeSamplerBind) {
         if (computePipeline->header.numSamplers > 0) {
