@@ -10851,31 +10851,35 @@ static bool VULKAN_INTERNAL_FinalizeSubmission(
 }
 
 // Called by the recording thread under submitLock. Clearing *buffer marks
-// the point after which failure consumes the recording.
-static bool VULKAN_PrepareOffscreen(SDL_GPUCommandBuffer **buffer)
+// the point after which failure consumes the recording. Present transitions
+// are recorded here, on the thread that owns the command pool; the issuing
+// thread only submits and presents (both under submitLock, which serialises
+// the shared queue as vkQueueSubmit and vkQueuePresentKHR require).
+static bool VULKAN_PrepareSubmission(SDL_GPUCommandBuffer **buffer)
 {
     VulkanCommandBuffer *cb = (VulkanCommandBuffer *)*buffer;
     VulkanRenderer *renderer = cb->renderer;
-    if (cb->swapchainRequested || cb->presentDataCount) {
-        return SDL_SetError("Swapchain work requires synchronous submission");
+    if (renderer->submissionFailed) {
+        return SDL_SetError("Vulkan queue requires device recreation");
     }
     // Defrag publishes active replacements during recording. Keep that transaction
     // on the synchronous path, with its transfer barriers and queue issue under
     // one submitLock acquisition. The caller retains its recording for fallback.
-    if (renderer->submissionFailed) {
-        return SDL_SetError("Vulkan queue requires device recreation");
-    }
+    // The condition mirrors when a synchronous submit would service defrag.
     SDL_LockMutex(renderer->windowLock);
-    bool headless = renderer->claimedWindowCount == 0;
+    bool cleanupSubmission = renderer->claimedWindowCount == 0 || cb->swapchainRequested;
     SDL_UnlockMutex(renderer->windowLock);
     SDL_LockMutex(renderer->allocatorLock);
-    bool needsDefrag = headless && renderer->allocationsToDefragCount && !renderer->defragInProgress;
+    bool needsDefrag = cleanupSubmission && renderer->allocationsToDefragCount && !renderer->defragInProgress;
     SDL_UnlockMutex(renderer->allocatorLock);
     if (needsDefrag) {
         return SDL_SetError("Vulkan memory defragmentation requires synchronous submission");
     }
     *buffer = NULL;
     if (!VULKAN_INTERNAL_FinalizeSubmission(cb, false)) {
+        // An acquired image that is never presented leaves its acquire
+        // semaphore signalled; like a failed synchronous present, this is terminal.
+        renderer->submissionFailed = cb->presentDataCount > 0;
         cb->autoReleaseFence = false;
         VULKAN_INTERNAL_CleanCommandBuffer(renderer, cb, true);
         return false;
@@ -10886,6 +10890,7 @@ static bool VULKAN_PrepareOffscreen(SDL_GPUCommandBuffer **buffer)
 static bool VULKAN_INTERNAL_Submit(
     SDL_GPUCommandBuffer *commandBuffer,
     SDL_GPUFence **fence,
+    Uint32 *status,
     bool finalized)
 {
     VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
@@ -10979,6 +10984,12 @@ static bool VULKAN_INTERNAL_Submit(
         SDL_UnlockMutex(renderer->submitLock);
         CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
     }
+    if (status) {
+        *status |= SDL_GPU_WORK_SUBMITTED;
+        if (vulkanCommandBuffer->presentDataCount) {
+            *status |= SDL_GPU_WORK_PRESENT_REQUESTED;
+        }
+    }
 
     // Present, if applicable
     for (Uint32 j = 0; j < vulkanCommandBuffer->presentDataCount; j += 1) {
@@ -11019,6 +11030,11 @@ static bool VULKAN_INTERNAL_Submit(
             presentData->windowData->needsSurfaceRecreate = true;
         } else {
             if (presentResult != VK_SUCCESS) {
+                // The commands were submitted: a requested fence still describes them.
+                if (fence) {
+                    (void)SDL_AtomicIncRef(&vulkanCommandBuffer->inFlightFence->referenceCount);
+                    *fence = (SDL_GPUFence *)vulkanCommandBuffer->inFlightFence;
+                }
                 VULKAN_INTERNAL_ReleaseCommandBuffer(vulkanCommandBuffer);
                 SDL_UnlockMutex(renderer->submitLock);
             }
@@ -11068,6 +11084,10 @@ static bool VULKAN_INTERNAL_Submit(
         VULKAN_INTERNAL_PerformPendingDestroys(renderer);
     }
 
+    if (status && vulkanCommandBuffer->presentDataCount) {
+        *status |= SDL_GPU_WORK_PRESENTED;
+    }
+
     // Transfer the fence reference before another submission can recycle this buffer.
     if (fence) {
         (void)SDL_AtomicIncRef(&vulkanCommandBuffer->inFlightFence->referenceCount);
@@ -11084,13 +11104,13 @@ static bool VULKAN_INTERNAL_Submit(
 
 static bool VULKAN_Submit(SDL_GPUCommandBuffer *commandBuffer)
 {
-    return VULKAN_INTERNAL_Submit(commandBuffer, NULL, false);
+    return VULKAN_INTERNAL_Submit(commandBuffer, NULL, NULL, false);
 }
 
 static SDL_GPUFence *VULKAN_SubmitAndAcquireFence(SDL_GPUCommandBuffer *commandBuffer)
 {
     SDL_GPUFence *fence = NULL;
-    VULKAN_INTERNAL_Submit(commandBuffer, &fence, false);
+    VULKAN_INTERNAL_Submit(commandBuffer, &fence, NULL, false);
     return fence;
 }
 
@@ -13024,7 +13044,7 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
     result = (SDL_GPUDevice *)SDL_calloc(1, sizeof(SDL_GPUDevice));
     ASSIGN_DRIVER(VULKAN)
     result->prepared = &renderer->prepared;
-    renderer->prepared.Finalize = VULKAN_PrepareOffscreen;
+    renderer->prepared.Finalize = VULKAN_PrepareSubmission;
     renderer->prepared.Issue = VULKAN_INTERNAL_Submit;
 
     result->driverData = (SDL_GPURenderer *)renderer;

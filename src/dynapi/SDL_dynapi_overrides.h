@@ -1300,3 +1300,4 @@
 #define SDL_SupportsPreparedGPUWork SDL_SupportsPreparedGPUWork_REAL
 #define SDL_PrepareGPUWork SDL_PrepareGPUWork_REAL
 #define SDL_CompleteGPUWork SDL_CompleteGPUWork_REAL
+#define SDL_CompleteGPUWorkWithStatus SDL_CompleteGPUWorkWithStatus_REAL

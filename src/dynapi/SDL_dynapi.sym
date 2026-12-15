@@ -1274,6 +1274,7 @@ SDL3_0.0.0 {
     SDL_SupportsPreparedGPUWork;
     SDL_PrepareGPUWork;
     SDL_CompleteGPUWork;
+    SDL_CompleteGPUWorkWithStatus;
     # extra symbols go here (don't modify this line)
   local: *;
 };

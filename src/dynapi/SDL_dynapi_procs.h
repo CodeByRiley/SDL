@@ -1308,3 +1308,4 @@ SDL_DYNAPI_PROC(bool,SDL_SetWindowFillDocument,(SDL_Window *a,bool b),(a,b),retu
 SDL_DYNAPI_PROC(bool,SDL_SupportsPreparedGPUWork,(SDL_GPUDevice *a),(a),return)
 SDL_DYNAPI_PROC(bool,SDL_PrepareGPUWork,(SDL_GPUCommandBuffer **a,Uint64 *b),(a,b),return)
 SDL_DYNAPI_PROC(bool,SDL_CompleteGPUWork,(SDL_GPUDevice *a,Uint64 b,SDL_GPUFence **c),(a,b,c),return)
+SDL_DYNAPI_PROC(bool,SDL_CompleteGPUWorkWithStatus,(SDL_GPUDevice *a,Uint64 b,SDL_GPUFence **c,Uint32 *d),(a,b,c,d),return)

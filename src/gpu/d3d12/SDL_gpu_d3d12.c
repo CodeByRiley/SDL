@@ -865,6 +865,18 @@ typedef struct D3D12PresentData
     Uint32 swapchainImageIndex;
 } D3D12PresentData;
 
+// An executed swapchain image awaiting IDXGISwapChain::Present. The record
+// holds one reference to the frame's fence for the window's in-flight slot.
+typedef struct D3D12PresentRecord
+{
+    D3D12WindowData *windowData;
+    Uint32 swapchainImageIndex;
+    D3D12Fence *fence;
+    bool prepared; // From the prepared slot: the outcome belongs to its ticket.
+} D3D12PresentRecord;
+
+#define D3D12_MAX_DEFERRED_PRESENTS 4
+
 #ifdef USE_PIX_RUNTIME
 typedef struct WinPixEventRuntimeFns {
     pfnBeginEventOnCommandList pBeginEventOnCommandList;
@@ -989,7 +1001,15 @@ struct D3D12Renderer
     GPUPreparedSubmission prepared;
     bool missingRetirementSignal;
     bool testFailedSignal;
+    bool testPresentMessage;
     D3D12Fence *idleMarker;
+    // DXGI presentation runs without submitLock. The queue and counter are
+    // protected by submitLock. presentIdle (manual reset) is signalled exactly
+    // when presentationsInFlight is zero; swapchain entry points wait for it.
+    D3D12PresentRecord deferredPresents[D3D12_MAX_DEFERRED_PRESENTS];
+    Uint32 deferredPresentCount;
+    Uint32 presentationsInFlight;
+    HANDLE presentIdle;
     SDL_Mutex *windowLock;
     SDL_Mutex *fenceLock;
     SDL_Mutex *disposeLock;
@@ -1764,6 +1784,9 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
     SDL_DestroyMutex(renderer->acquireCommandBufferLock);
     SDL_DestroyMutex(renderer->acquireUniformBufferLock);
     SDL_DestroyMutex(renderer->submitLock);
+    if (renderer->presentIdle) {
+        CloseHandle(renderer->presentIdle);
+    }
     SDL_DestroyMutex(renderer->windowLock);
     SDL_DestroyMutex(renderer->fenceLock);
     SDL_DestroyMutex(renderer->disposeLock);
@@ -8086,24 +8109,6 @@ static bool D3D12_INTERNAL_FinalizeSubmission(D3D12CommandBuffer *d3d12CommandBu
     return true;
 }
 
-// Called by the recording thread under submitLock. Clearing *buffer marks
-// the point after which failure consumes the recording.
-static bool D3D12_PrepareOffscreen(SDL_GPUCommandBuffer **buffer)
-{
-    D3D12CommandBuffer *cb = (D3D12CommandBuffer *)*buffer;
-    if (cb->presentDataCount) {
-        return SDL_SetError("Swapchain work requires synchronous submission");
-    }
-    *buffer = NULL;
-    if (!D3D12_INTERNAL_FinalizeSubmission(cb)) {
-        cb->discard = true;
-        cb->autoReleaseFence = false;
-        D3D12_INTERNAL_CleanCommandBuffer(cb->renderer, cb, true);
-        return false;
-    }
-    return true;
-}
-
 // A failed presented list never reaches Present's normal GetBuffer release.
 static void D3D12_INTERNAL_DropPresentReferences(D3D12CommandBuffer *cb)
 {
@@ -8116,9 +8121,158 @@ static void D3D12_INTERNAL_DropPresentReferences(D3D12CommandBuffer *cb)
     cb->presentDataCount = 0;
 }
 
+// Called by the recording thread under submitLock. Clearing *buffer marks
+// the point after which failure consumes the recording. Back-buffer barriers
+// are recorded and the list closed here; the issuing thread executes it and
+// presents its swapchain images.
+static bool D3D12_PrepareSubmission(SDL_GPUCommandBuffer **buffer)
+{
+    D3D12CommandBuffer *cb = (D3D12CommandBuffer *)*buffer;
+    *buffer = NULL;
+    if (!D3D12_INTERNAL_FinalizeSubmission(cb)) {
+        D3D12_INTERNAL_DropPresentReferences(cb);
+        cb->discard = true;
+        cb->autoReleaseFence = false;
+        D3D12_INTERNAL_CleanCommandBuffer(cb->renderer, cb, true);
+        return false;
+    }
+    return true;
+}
+
+#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+static D3D12Renderer *D3D12_INTERNAL_SlotRenderer(GPUPreparedSubmission *slot)
+{
+    return (D3D12Renderer *)((Uint8 *)slot - offsetof(D3D12Renderer, prepared));
+}
+
+// Presents executed records in order on the calling thread. Must run without
+// submitLock unless used as the overflow fallback, which upstream SDL also ran
+// under the lock. Window state touched here is read by swapchain entry points
+// only after they observe presentIdle, which SetEvent publishes.
+static bool D3D12_INTERNAL_PresentRecords(D3D12Renderer *renderer, const D3D12PresentRecord *records, Uint32 count)
+{
+    bool ownPresented = true;
+    bool preparedPresented = true;
+    bool hasPrepared = false;
+    HRESULT failure = S_OK;
+
+    for (Uint32 i = 0; i < count; i += 1) {
+        const D3D12PresentRecord *record = &records[i];
+        D3D12WindowData *windowData = record->windowData;
+
+        // NOTE: flip discard always supported since DXGI 1.4 is required
+        Uint32 syncInterval = 1;
+        if (windowData->present_mode == SDL_GPU_PRESENTMODE_IMMEDIATE ||
+            windowData->present_mode == SDL_GPU_PRESENTMODE_MAILBOX) {
+            syncInterval = 0;
+        }
+
+        Uint32 presentFlags = 0;
+        if (renderer->supportsTearing &&
+            windowData->present_mode == SDL_GPU_PRESENTMODE_IMMEDIATE) {
+            presentFlags = DXGI_PRESENT_ALLOW_TEARING;
+        }
+
+        bool messageDispatched = true;
+        if (renderer->testPresentMessage && record->prepared) {
+            HWND hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(windowData->window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+            DWORD_PTR reply;
+            messageDispatched = hwnd && SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_BLOCK, 5000, &reply);
+        }
+
+        HRESULT res = IDXGISwapChain_Present(
+            windowData->swapchain,
+            syncInterval,
+            presentFlags);
+        if (!messageDispatched) {
+            res = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+
+        ID3D12Resource_Release(windowData->textureContainers[record->swapchainImageIndex].activeTexture->resource);
+
+        // The record's fence reference moves to the window's in-flight slot.
+        windowData->inFlightFences[windowData->frameCounter] = (SDL_GPUFence *)record->fence;
+
+        // Normally this is '% allowedFramesInFlight', but the value gets clamped
+        // at swapchain creation time, so use swapchainTextureCount instead
+        windowData->frameCounter = (windowData->frameCounter + 1) % windowData->swapchainTextureCount;
+
+        hasPrepared |= record->prepared;
+        if (FAILED(res)) {
+            failure = res;
+            if (record->prepared) {
+                preparedPresented = false;
+            } else {
+                ownPresented = false;
+            }
+        }
+    }
+
+    if (!ownPresented) {
+        SDL_SetError("IDXGISwapChain::Present failed (HRESULT 0x%08x)", (unsigned int)failure);
+    }
+
+    SDL_LockMutex(renderer->submitLock);
+    if (hasPrepared) {
+        if (preparedPresented) {
+            renderer->prepared.status |= SDL_GPU_WORK_PRESENTED;
+        } else {
+            SDL_snprintf(renderer->prepared.error, sizeof(renderer->prepared.error),
+                         "IDXGISwapChain::Present failed (HRESULT 0x%08x)", (unsigned int)failure);
+        }
+    }
+    renderer->presentationsInFlight -= count;
+    if (renderer->presentationsInFlight == 0) {
+        SetEvent(renderer->presentIdle);
+    }
+    SDL_UnlockMutex(renderer->submitLock);
+    return ownPresented;
+}
+
+// Presents prepared work a drain queued. Any thread finishing a drain, or the
+// ticket owner in SDL_CompleteGPUWork, takes the whole queue exactly once.
+static void D3D12_INTERNAL_PresentPrepared(GPUPreparedSubmission *slot)
+{
+    D3D12Renderer *renderer = D3D12_INTERNAL_SlotRenderer(slot);
+    D3D12PresentRecord records[D3D12_MAX_DEFERRED_PRESENTS];
+
+    SDL_LockMutex(renderer->submitLock);
+    Uint32 count = renderer->deferredPresentCount;
+    SDL_memcpy(records, renderer->deferredPresents, count * sizeof(*records));
+    renderer->deferredPresentCount = 0;
+    SDL_UnlockMutex(renderer->submitLock);
+
+    if (count) {
+        D3D12_INTERNAL_PresentRecords(renderer, records, count);
+    }
+}
+
+// Waits until no presentation is queued or in progress. A worker's Present can
+// send the window thread a synchronous message (DXGI multithread guidance), so
+// inbound sent messages are dispatched while waiting. Posted messages, and so
+// SDL's event queue, are left for the application's own event loop.
+static void D3D12_INTERNAL_AwaitPresentation(GPUPreparedSubmission *slot)
+{
+    D3D12Renderer *renderer = D3D12_INTERNAL_SlotRenderer(slot);
+    for (;;) {
+        DWORD wait = MsgWaitForMultipleObjectsEx(1, &renderer->presentIdle, INFINITE, QS_SENDMESSAGE, 0);
+        if (wait == WAIT_OBJECT_0) {
+            return;
+        }
+        if (wait != WAIT_OBJECT_0 + 1) {
+            SDL_LogError(SDL_LOG_CATEGORY_GPU, "Waiting for D3D12 presentation failed (0x%08lx)", GetLastError());
+            return;
+        }
+        MSG message;
+        PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+}
+#endif
+
 static bool D3D12_INTERNAL_Submit(
     SDL_GPUCommandBuffer *commandBuffer,
     SDL_GPUFence **fence,
+    Uint32 *status,
     bool finalized)
 {
     D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
@@ -8174,9 +8328,44 @@ static bool D3D12_INTERNAL_Submit(
     if (fence) {
         (void)SDL_AtomicIncRef(&callerFence->referenceCount);
     }
+    if (status) {
+        *status |= SDL_GPU_WORK_SUBMITTED;
+        if (d3d12CommandBuffer->presentDataCount) {
+            *status |= SDL_GPU_WORK_PRESENT_REQUESTED;
+        }
+    }
 
     bool result = true;
 
+#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+    // DXGI may send the window thread a message from Present, so presentation
+    // runs once submitLock is released. Prepared records wait in the renderer
+    // queue for whoever finishes the drain; a synchronous submission presents
+    // its own before returning, keeping its return the CPU presentation point.
+    // Swapchain acquisition waits for presentIdle, so no other presentation can
+    // be outstanding when a buffer that owns a back buffer is submitted.
+    D3D12PresentRecord ownPresents[D3D12_MAX_DEFERRED_PRESENTS];
+    Uint32 ownPresentCount = 0;
+    for (Uint32 i = 0; i < d3d12CommandBuffer->presentDataCount; i += 1) {
+        D3D12PresentRecord record;
+        record.windowData = d3d12CommandBuffer->presentDatas[i].windowData;
+        record.swapchainImageIndex = d3d12CommandBuffer->presentDatas[i].swapchainImageIndex;
+        record.fence = d3d12CommandBuffer->inFlightFence;
+        record.prepared = finalized;
+        (void)SDL_AtomicIncRef(&record.fence->referenceCount);
+        if (renderer->presentationsInFlight++ == 0) {
+            ResetEvent(renderer->presentIdle);
+        }
+        if (finalized && renderer->deferredPresentCount < D3D12_MAX_DEFERRED_PRESENTS) {
+            renderer->deferredPresents[renderer->deferredPresentCount++] = record;
+        } else if (!finalized && ownPresentCount < D3D12_MAX_DEFERRED_PRESENTS) {
+            ownPresents[ownPresentCount++] = record;
+        } else {
+            // More windows than one queue holds: present under submitLock as upstream did.
+            result &= D3D12_INTERNAL_PresentRecords(renderer, &record, 1);
+        }
+    }
+#else
     // Present, if applicable
     for (Uint32 i = 0; i < d3d12CommandBuffer->presentDataCount; i += 1) {
         D3D12PresentData *presentData = &d3d12CommandBuffer->presentDatas[i];
@@ -8230,6 +8419,10 @@ static bool D3D12_INTERNAL_Submit(
         // at swapchain creation time, so use swapchainTextureCount instead
         windowData->frameCounter = (windowData->frameCounter + 1) % windowData->swapchainTextureCount;
     }
+    if (status && d3d12CommandBuffer->presentDataCount && result) {
+        *status |= SDL_GPU_WORK_PRESENTED;
+    }
+#endif
 
     // Check for cleanups
     for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
@@ -8245,7 +8438,15 @@ static bool D3D12_INTERNAL_Submit(
     }
 
     D3D12_INTERNAL_PerformPendingDestroys(renderer);
+    SDL_UnlockMutex(renderer->submitLock);
 
+#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+    if (ownPresentCount) {
+        result &= D3D12_INTERNAL_PresentRecords(renderer, ownPresents, ownPresentCount);
+    }
+#endif
+
+    // callerFence holds its own reference, so it outlives buffer recycling.
     if (fence) {
         if (result) {
             *fence = (SDL_GPUFence *)callerFence;
@@ -8253,7 +8454,6 @@ static bool D3D12_INTERNAL_Submit(
             D3D12_ReleaseFence((SDL_GPURenderer *)renderer, (SDL_GPUFence *)callerFence);
         }
     }
-    SDL_UnlockMutex(renderer->submitLock);
     return result;
 
 unexecuted:
@@ -8267,14 +8467,14 @@ unexecuted:
 static bool D3D12_Submit(
     SDL_GPUCommandBuffer *commandBuffer)
 {
-    return D3D12_INTERNAL_Submit(commandBuffer, NULL, false);
+    return D3D12_INTERNAL_Submit(commandBuffer, NULL, NULL, false);
 }
 
 static SDL_GPUFence *D3D12_SubmitAndAcquireFence(
     SDL_GPUCommandBuffer *commandBuffer)
 {
     SDL_GPUFence *fence = NULL;
-    if (!D3D12_INTERNAL_Submit(commandBuffer, &fence, false)) {
+    if (!D3D12_INTERNAL_Submit(commandBuffer, &fence, NULL, false)) {
         return NULL;
     }
     return fence;
@@ -9132,6 +9332,9 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
 
     // Debug-device fault injection exercises the interval after Execute and before Signal.
     renderer->testFailedSignal = debugMode && SDL_GetBooleanProperty(props, "EmbersWake.gpu.test_failed_signal", false);
+    // Debug-device fault injection: before presenting prepared work, send the window thread a
+    // synchronous message, as DXGI may, to prove waiters dispatch it instead of deadlocking.
+    renderer->testPresentMessage = debugMode && SDL_GetBooleanProperty(props, "EmbersWake.gpu.test_present_message", false);
 
     bool hasDxgiDebug = false;
 #if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
@@ -9709,6 +9912,11 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
     renderer->acquireUniformBufferLock = SDL_CreateMutex();
     renderer->submitLock = SDL_CreateMutex();
     renderer->prepared.lock = renderer->submitLock;
+    renderer->presentIdle = CreateEventW(NULL, TRUE, TRUE, NULL);
+    if (!renderer->presentIdle) {
+        D3D12_INTERNAL_DestroyRenderer(renderer);
+        SET_STRING_ERROR_AND_RETURN("Failed to create D3D12 presentation event", NULL);
+    }
     renderer->windowLock = SDL_CreateMutex();
     renderer->fenceLock = SDL_CreateMutex();
     renderer->disposeLock = SDL_CreateMutex();
@@ -9767,8 +9975,12 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
 
     ASSIGN_DRIVER(D3D12)
     result->prepared = &renderer->prepared;
-    renderer->prepared.Finalize = D3D12_PrepareOffscreen;
+    renderer->prepared.Finalize = D3D12_PrepareSubmission;
     renderer->prepared.Issue = D3D12_INTERNAL_Submit;
+#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+    renderer->prepared.Present = D3D12_INTERNAL_PresentPrepared;
+    renderer->prepared.AwaitPresentation = D3D12_INTERNAL_AwaitPresentation;
+#endif
     result->driverData = (SDL_GPURenderer *)renderer;
     result->shader_formats = shaderFormats;
     result->debug_mode = debugMode;

@@ -757,15 +757,48 @@ SDL_GPUDevice *SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID props)
 
 // Caller holds the backend submission mutex. Detach before entering Issue:
 // SDL mutexes permit same-thread reentry, including backend-internal submits.
+// A backend that defers presentation past the mutex (D3D12) leaves it queued;
+// the caller runs SDL_FinishPreparedGPUPresentation after its final unlock.
 void SDL_DrainPreparedGPUWork(GPUPreparedSubmission *slot)
 {
     if (slot->pending) {
         SDL_GPUCommandBuffer *buffer = slot->pending;
         slot->pending = NULL;
-        if (!slot->Issue(buffer, &slot->fence, true)) {
+        if (!slot->Issue(buffer, &slot->fence, &slot->status, true)) {
             SDL_strlcpy(slot->error, SDL_GetError(), sizeof(slot->error));
         }
     }
+}
+
+// Never call with the submission mutex held. Performs any presentation this
+// thread deferred, then waits for presentation running on another thread. The
+// D3D12 wait dispatches inbound sent window messages, so a window thread cannot
+// deadlock with a worker whose Present sends it a message.
+void SDL_FinishPreparedGPUPresentation(GPUPreparedSubmission *slot)
+{
+    if (slot->Present) {
+        slot->Present(slot);
+    }
+    if (slot->AwaitPresentation) {
+        slot->AwaitPresentation(slot);
+    }
+}
+
+// Swapchain and window lifecycle entry points read or replace state that a
+// prepared submission publishes when it presents: frame counters, in-flight
+// fences, back-buffer references and semaphores. Issue any committed ticket and
+// complete its presentation first, so no entry point observes a half-presented
+// frame. The ticket's result stays in the slot for its owner.
+static void SDL_FlushPreparedGPUWork(SDL_GPUDevice *device)
+{
+    GPUPreparedSubmission *slot = device->prepared;
+    if (!slot || !slot->lock) {
+        return;
+    }
+    SDL_LockMutex(slot->lock);
+    SDL_DrainPreparedGPUWork(slot);
+    SDL_UnlockMutex(slot->lock);
+    SDL_FinishPreparedGPUPresentation(slot);
 }
 
 bool SDL_SupportsPreparedGPUWork(SDL_GPUDevice *device)
@@ -782,10 +815,12 @@ bool SDL_PrepareGPUWork(SDL_GPUCommandBuffer **buffer, Uint64 *ticket)
     if (!SDL_SupportsPreparedGPUWork(header->device)) {
         return SDL_Unsupported();
     }
+    // A recording holding swapchain images can be prepared: finalisation emits
+    // their present transitions here, and the issuing thread presents them.
     if (header->recordingThread != SDL_GetCurrentThreadID() || header->submitted ||
         header->render_pass.in_progress || header->compute_pass.in_progress ||
-        header->copy_pass.in_progress || header->swapchain_texture_acquired) {
-        return SDL_SetError("Preparation requires an ended offscreen recording on its owning thread");
+        header->copy_pass.in_progress) {
+        return SDL_SetError("Preparation requires an ended recording on its owning thread");
     }
 
     GPUPreparedSubmission *slot = header->device->prepared;
@@ -807,10 +842,13 @@ bool SDL_PrepareGPUWork(SDL_GPUCommandBuffer **buffer, Uint64 *ticket)
     return true;
 }
 
-bool SDL_CompleteGPUWork(SDL_GPUDevice *device, Uint64 ticket, SDL_GPUFence **fence)
+bool SDL_CompleteGPUWorkWithStatus(SDL_GPUDevice *device, Uint64 ticket, SDL_GPUFence **fence, Uint32 *status)
 {
     if (fence) {
         *fence = NULL;
+    }
+    if (status) {
+        *status = 0;
     }
     if (!SDL_SupportsPreparedGPUWork(device)) {
         return SDL_Unsupported();
@@ -822,17 +860,49 @@ bool SDL_CompleteGPUWork(SDL_GPUDevice *device, Uint64 ticket, SDL_GPUFence **fe
         return SDL_SetError("Invalid or consumed GPU submission ticket");
     }
     SDL_DrainPreparedGPUWork(slot);
-    bool ok = slot->fence != NULL;
+    SDL_UnlockMutex(slot->lock);
+
+    // The ticket stays valid while its presentation finishes, possibly on the
+    // thread that drained it. Presenters record their outcome in slot->status
+    // under the mutex before releasing the presentation wait.
+    SDL_FinishPreparedGPUPresentation(slot);
+
+    SDL_LockMutex(slot->lock);
+    Uint32 flags = slot->status;
+    bool submitted = (flags & SDL_GPU_WORK_SUBMITTED) && slot->fence;
+    bool ok = submitted && (!(flags & SDL_GPU_WORK_PRESENT_REQUESTED) || (flags & SDL_GPU_WORK_PRESENTED));
     if (!ok) {
-        SDL_SetError("%s", slot->error);
-    } else if (fence) {
+        SDL_SetError("%s", slot->error[0] ? slot->error : "Prepared GPU work failed");
+    }
+    // Submitted work always transfers its fence, even if presentation failed.
+    if (submitted && fence) {
         *fence = slot->fence;
-    } else {
+    } else if (slot->fence) {
         device->ReleaseFence(device->driverData, slot->fence);
     }
+    if (status) {
+        *status = submitted ? flags : 0;
+    }
     slot->fence = NULL;
+    slot->status = 0;
+    slot->error[0] = '\0';
     slot->ticket = 0;
     SDL_UnlockMutex(slot->lock);
+    return ok;
+}
+
+// Original contract: a fence is transferred only on complete success.
+bool SDL_CompleteGPUWork(SDL_GPUDevice *device, Uint64 ticket, SDL_GPUFence **fence)
+{
+    SDL_GPUFence *issued = NULL;
+    bool ok = SDL_CompleteGPUWorkWithStatus(device, ticket, fence ? &issued : NULL, NULL);
+    if (fence) {
+        if (!ok && issued) {
+            device->ReleaseFence(device->driverData, issued);
+            issued = NULL;
+        }
+        *fence = issued;
+    }
     return ok;
 }
 
@@ -845,6 +915,7 @@ void SDL_DestroyGPUDevice(SDL_GPUDevice *device)
             SDL_LogError(SDL_LOG_CATEGORY_GPU, "Draining prepared submission at shutdown: %s", SDL_GetError());
         }
     }
+    SDL_FlushPreparedGPUWork(device);
     device->DestroyDevice(device);
 }
 
@@ -3531,6 +3602,7 @@ void SDL_ReleaseWindowFromGPUDevice(
         return;
     }
 
+    SDL_FlushPreparedGPUWork(device);
     device->ReleaseWindow(
         device->driverData,
         window);
@@ -3554,6 +3626,7 @@ bool SDL_SetGPUSwapchainParameters(
         CHECK_PRESENTMODE_ENUM_INVALID(present_mode, false)
     }
 
+    SDL_FlushPreparedGPUWork(device);
     return device->SetSwapchainParameters(
         device->driverData,
         window,
@@ -3576,6 +3649,7 @@ bool SDL_SetGPUAllowedFramesInFlight(
     }
 
     allowed_frames_in_flight = SDL_clamp(allowed_frames_in_flight, 1, 3);
+    SDL_FlushPreparedGPUWork(device);
     return device->SetAllowedFramesInFlight(
         device->driverData,
         allowed_frames_in_flight);
@@ -3626,6 +3700,7 @@ bool SDL_AcquireGPUSwapchainTexture(
         CHECK_ANY_PASS_IN_PROGRESS("Cannot acquire a swapchain texture during a pass!", false)
     }
 
+    SDL_FlushPreparedGPUWork(COMMAND_BUFFER_DEVICE);
     bool result = COMMAND_BUFFER_DEVICE->AcquireSwapchainTexture(
         command_buffer,
         window,
@@ -3650,6 +3725,7 @@ bool SDL_WaitForGPUSwapchain(
         return SDL_InvalidParamError("window");
     }
 
+    SDL_FlushPreparedGPUWork(device);
     return device->WaitForSwapchain(
         device->driverData,
         window);
@@ -3684,6 +3760,7 @@ bool SDL_WaitAndAcquireGPUSwapchainTexture(
         CHECK_ANY_PASS_IN_PROGRESS("Cannot acquire a swapchain texture during a pass!", false)
     }
 
+    SDL_FlushPreparedGPUWork(COMMAND_BUFFER_DEVICE);
     bool result = COMMAND_BUFFER_DEVICE->WaitAndAcquireSwapchainTexture(
         command_buffer,
         window,
@@ -3793,6 +3870,8 @@ bool SDL_WaitForGPUIdle(
 {
     CHECK_DEVICE_MAGIC(device, false);
 
+    // Idle includes CPU presentation of prepared work, not only queue completion.
+    SDL_FlushPreparedGPUWork(device);
     return device->Wait(
         device->driverData);
 }

@@ -4364,7 +4364,8 @@ extern SDL_DECLSPEC bool SDLCALL SDL_WaitAndAcquireGPUSwapchainTexture(
     Uint32 *swapchain_texture_width,
     Uint32 *swapchain_texture_height);
 
-/** Query the loaded backend for the EmbersWake single-slot offscreen extension. */
+/** Query the loaded backend for the EmbersWake single-slot prepared submission
+ * extension. Prepared recordings may own swapchain images. */
 extern SDL_DECLSPEC bool SDLCALL SDL_SupportsPreparedGPUWork(SDL_GPUDevice *device);
 /** On success consume *buffer and publish a device-local ticket. A non-NULL
  * buffer on failure remains owned by the recorder, suitable for synchronous
@@ -4374,6 +4375,19 @@ extern SDL_DECLSPEC bool SDLCALL SDL_PrepareGPUWork(SDL_GPUCommandBuffer **buffe
  * reference if requested. Passing NULL relinquishes the result and still
  * submits the committed work. Join all callers before destroying the device. */
 extern SDL_DECLSPEC bool SDLCALL SDL_CompleteGPUWork(SDL_GPUDevice *device, Uint64 ticket, SDL_GPUFence **fence);
+
+/** The queue accepted the prepared commands; a requested fence was transferred. */
+#define SDL_GPU_WORK_SUBMITTED          0x1u
+/** The prepared recording owned at least one swapchain image. */
+#define SDL_GPU_WORK_PRESENT_REQUESTED  0x2u
+/** Every owned swapchain image was presented (out-of-date counts as presented). */
+#define SDL_GPU_WORK_PRESENTED          0x4u
+
+/** As SDL_CompleteGPUWork, returning after CPU submission and CPU presentation
+ * of the ticket have finished. Returns true only if both succeeded. *status
+ * receives SDL_GPU_WORK_* flags. Whenever SDL_GPU_WORK_SUBMITTED is set, a
+ * requested fence is transferred even if presentation failed. */
+extern SDL_DECLSPEC bool SDLCALL SDL_CompleteGPUWorkWithStatus(SDL_GPUDevice *device, Uint64 ticket, SDL_GPUFence **fence, Uint32 *status);
 
 /**
  * Submits a command buffer so its commands can be processed on the GPU.

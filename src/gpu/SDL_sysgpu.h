@@ -665,21 +665,32 @@ void SDL_GPU_BlitCommon(
 
 typedef struct SDL_GPURenderer SDL_GPURenderer;
 
-// One committed offscreen buffer per device. All mutable fields are protected
-// by the backend submitLock. A helper can issue the work and leave its result
-// for the ticket owner without waiting for another CPU thread.
-typedef struct GPUPreparedSubmission
+// One committed buffer per device, which may own swapchain images. All mutable
+// fields are protected by the backend submitLock. A helper can issue the work
+// and leave its result for the ticket owner without waiting for another CPU
+// thread. The ticket remains set until its owner has collected submission and
+// presentation results, so at most one prepared presentation is outstanding.
+typedef struct GPUPreparedSubmission GPUPreparedSubmission;
+struct GPUPreparedSubmission
 {
     SDL_Mutex *lock;
     Uint64 sequence, ticket;
     SDL_GPUCommandBuffer *pending;
     SDL_GPUFence *fence;
+    Uint32 status; // SDL_GPU_WORK_* flags of the issued ticket.
     char error[256];
     bool (*Finalize)(SDL_GPUCommandBuffer **buffer);
-    bool (*Issue)(SDL_GPUCommandBuffer *buffer, SDL_GPUFence **fence, bool finalized);
-} GPUPreparedSubmission;
+    // Issue ORs SDL_GPU_WORK_* flags into *status. finalized marks slot work.
+    bool (*Issue)(SDL_GPUCommandBuffer *buffer, SDL_GPUFence **fence, Uint32 *status, bool finalized);
+    // Optional, for backends that present outside submitLock. Both are called
+    // without the mutex held. Present performs presentation queued by a drain;
+    // AwaitPresentation returns once no presentation is queued or in progress.
+    void (*Present)(GPUPreparedSubmission *slot);
+    void (*AwaitPresentation)(GPUPreparedSubmission *slot);
+};
 
 extern void SDL_DrainPreparedGPUWork(GPUPreparedSubmission *slot);
+extern void SDL_FinishPreparedGPUPresentation(GPUPreparedSubmission *slot);
 
 struct SDL_GPUDevice
 {
