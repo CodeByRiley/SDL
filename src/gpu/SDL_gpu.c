@@ -430,6 +430,11 @@ void SDL_GPU_BlitCommon(
     Uint32 *blit_pipeline_count,
     Uint32 *blit_pipeline_capacity)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
+
     CommandBufferCommonHeader *cmdbufHeader = (CommandBufferCommonHeader *)command_buffer;
     SDL_GPURenderPass *render_pass;
     TextureCommonHeader *src_header = (TextureCommonHeader *)info->source.texture;
@@ -750,9 +755,96 @@ SDL_GPUDevice *SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID props)
 #endif // SDL_GPU_DISABLED
 }
 
+// Caller holds the backend submission mutex. Detach before entering Issue:
+// SDL mutexes permit same-thread reentry, including backend-internal submits.
+void SDL_DrainPreparedGPUWork(GPUPreparedSubmission *slot)
+{
+    if (slot->pending) {
+        SDL_GPUCommandBuffer *buffer = slot->pending;
+        slot->pending = NULL;
+        if (!slot->Issue(buffer, &slot->fence, true)) {
+            SDL_strlcpy(slot->error, SDL_GetError(), sizeof(slot->error));
+        }
+    }
+}
+
+bool SDL_SupportsPreparedGPUWork(SDL_GPUDevice *device)
+{
+    return device && device->prepared && device->prepared->lock;
+}
+
+bool SDL_PrepareGPUWork(SDL_GPUCommandBuffer **buffer, Uint64 *ticket)
+{
+    if (!buffer || !*buffer || !ticket) {
+        return SDL_InvalidParamError("buffer/ticket");
+    }
+    CommandBufferCommonHeader *header = (CommandBufferCommonHeader *)*buffer;
+    if (!SDL_SupportsPreparedGPUWork(header->device)) {
+        return SDL_Unsupported();
+    }
+    if (header->recordingThread != SDL_GetCurrentThreadID() || header->submitted ||
+        header->render_pass.in_progress || header->compute_pass.in_progress ||
+        header->copy_pass.in_progress || header->swapchain_texture_acquired) {
+        return SDL_SetError("Preparation requires an ended offscreen recording on its owning thread");
+    }
+
+    GPUPreparedSubmission *slot = header->device->prepared;
+    SDL_LockMutex(slot->lock);
+    if (slot->ticket || slot->sequence == SDL_MAX_UINT64) {
+        SDL_UnlockMutex(slot->lock);
+        return SDL_SetError("Prepared submission slot unavailable");
+    }
+    SDL_GPUCommandBuffer *recorded = *buffer;
+    if (!slot->Finalize(buffer)) {
+        SDL_UnlockMutex(slot->lock);
+        return false;
+    }
+    header->submitted = header->sealed = true;
+    slot->pending = recorded;
+    slot->ticket = ++slot->sequence;
+    *ticket = slot->ticket;
+    SDL_UnlockMutex(slot->lock);
+    return true;
+}
+
+bool SDL_CompleteGPUWork(SDL_GPUDevice *device, Uint64 ticket, SDL_GPUFence **fence)
+{
+    if (fence) {
+        *fence = NULL;
+    }
+    if (!SDL_SupportsPreparedGPUWork(device)) {
+        return SDL_Unsupported();
+    }
+    GPUPreparedSubmission *slot = device->prepared;
+    SDL_LockMutex(slot->lock);
+    if (!ticket || slot->ticket != ticket) {
+        SDL_UnlockMutex(slot->lock);
+        return SDL_SetError("Invalid or consumed GPU submission ticket");
+    }
+    SDL_DrainPreparedGPUWork(slot);
+    bool ok = slot->fence != NULL;
+    if (!ok) {
+        SDL_SetError("%s", slot->error);
+    } else if (fence) {
+        *fence = slot->fence;
+    } else {
+        device->ReleaseFence(device->driverData, slot->fence);
+    }
+    slot->fence = NULL;
+    slot->ticket = 0;
+    SDL_UnlockMutex(slot->lock);
+    return ok;
+}
+
 void SDL_DestroyGPUDevice(SDL_GPUDevice *device)
 {
     CHECK_DEVICE_MAGIC(device, );
+    // Destruction requires exclusive device ownership, including joined workers.
+    if (device->prepared && device->prepared->ticket) {
+        if (!SDL_CompleteGPUWork(device, device->prepared->ticket, NULL)) {
+            SDL_LogError(SDL_LOG_CATEGORY_GPU, "Draining prepared submission at shutdown: %s", SDL_GetError());
+        }
+    }
     device->DestroyDevice(device);
 }
 
@@ -1476,6 +1568,11 @@ void SDL_InsertGPUDebugLabel(
     SDL_GPUCommandBuffer *command_buffer,
     const char *text)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
+
     CHECK_PARAM(command_buffer == NULL) {
         SDL_InvalidParamError("command_buffer");
         return;
@@ -1498,6 +1595,11 @@ void SDL_PushGPUDebugGroup(
     SDL_GPUCommandBuffer *command_buffer,
     const char *name)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
+
     CHECK_PARAM(command_buffer == NULL) {
         SDL_InvalidParamError("command_buffer");
         return;
@@ -1519,6 +1621,11 @@ void SDL_PushGPUDebugGroup(
 void SDL_PopGPUDebugGroup(
     SDL_GPUCommandBuffer *command_buffer)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
+
     CHECK_PARAM(command_buffer == NULL) {
         SDL_InvalidParamError("command_buffer");
         return;
@@ -1658,18 +1765,20 @@ SDL_GPUCommandBuffer *SDL_AcquireGPUCommandBuffer(
 
     commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
     commandBufferHeader->device = device;
+    commandBufferHeader->recordingThread = SDL_GetCurrentThreadID();
+    commandBufferHeader->sealed = false;
+    commandBufferHeader->swapchain_texture_acquired = false;
+    commandBufferHeader->submitted = false;
+    commandBufferHeader->copy_pass.in_progress = false;
+    commandBufferHeader->compute_pass.in_progress = false;
+    commandBufferHeader->render_pass.in_progress = false;
     commandBufferHeader->render_pass.command_buffer = command_buffer;
     commandBufferHeader->compute_pass.command_buffer = command_buffer;
     commandBufferHeader->copy_pass.command_buffer = command_buffer;
 
     if (device->debug_mode) {
-        commandBufferHeader->render_pass.in_progress = false;
         commandBufferHeader->render_pass.graphics_pipeline = NULL;
-        commandBufferHeader->compute_pass.in_progress = false;
         commandBufferHeader->compute_pass.compute_pipeline = NULL;
-        commandBufferHeader->copy_pass.in_progress = false;
-        commandBufferHeader->swapchain_texture_acquired = false;
-        commandBufferHeader->submitted = false;
         commandBufferHeader->ignore_render_pass_texture_validation = false;
         SDL_zeroa(commandBufferHeader->render_pass.vertex_sampler_bound);
         SDL_zeroa(commandBufferHeader->render_pass.vertex_storage_texture_bound);
@@ -1695,6 +1804,11 @@ void SDL_PushGPUVertexUniformData(
     const void *data,
     Uint32 length)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
+
     CHECK_PARAM(command_buffer == NULL) {
         SDL_InvalidParamError("command_buffer");
         return;
@@ -1725,6 +1839,11 @@ void SDL_PushGPUFragmentUniformData(
     const void *data,
     Uint32 length)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
+
     CHECK_PARAM(command_buffer == NULL) {
         SDL_InvalidParamError("command_buffer");
         return;
@@ -1755,6 +1874,11 @@ void SDL_PushGPUComputeUniformData(
     const void *data,
     Uint32 length)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
+
     CHECK_PARAM(command_buffer == NULL) {
         SDL_InvalidParamError("command_buffer");
         return;
@@ -1787,6 +1911,11 @@ SDL_GPURenderPass *SDL_BeginGPURenderPass(
     Uint32 num_color_targets,
     const SDL_GPUDepthStencilTargetInfo *depth_stencil_target_info)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return NULL;
+    }
+
     CommandBufferCommonHeader *commandBufferHeader;
 
     CHECK_PARAM(command_buffer == NULL) {
@@ -1896,8 +2025,8 @@ SDL_GPURenderPass *SDL_BeginGPURenderPass(
 
     commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
 
+    commandBufferHeader->render_pass.in_progress = true;
     if (COMMAND_BUFFER_DEVICE->debug_mode) {
-        commandBufferHeader->render_pass.in_progress = true;
         for (Uint32 i = 0; i < num_color_targets; i += 1) {
             commandBufferHeader->render_pass.color_targets[i] = color_target_infos[i].texture;
         }
@@ -1916,6 +2045,10 @@ void SDL_BindGPUGraphicsPipeline(
     SDL_GPURenderPass *render_pass,
     SDL_GPUGraphicsPipeline *graphics_pipeline)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -1939,6 +2072,10 @@ void SDL_SetGPUViewport(
     SDL_GPURenderPass *render_pass,
     const SDL_GPUViewport *viewport)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -1967,6 +2104,10 @@ void SDL_SetGPUScissor(
     SDL_GPURenderPass *render_pass,
     const SDL_Rect *scissor)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -1995,6 +2136,10 @@ void SDL_SetGPUBlendConstants(
     SDL_GPURenderPass *render_pass,
     SDL_FColor blend_constants)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2013,6 +2158,10 @@ void SDL_SetGPUStencilReference(
     SDL_GPURenderPass *render_pass,
     Uint8 reference)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2033,6 +2182,10 @@ void SDL_BindGPUVertexBuffers(
     const SDL_GPUBufferBinding *bindings,
     Uint32 num_bindings)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2058,6 +2211,10 @@ void SDL_BindGPUIndexBuffer(
     const SDL_GPUBufferBinding *binding,
     SDL_GPUIndexElementSize index_element_size)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2083,6 +2240,10 @@ void SDL_BindGPUVertexSamplers(
     const SDL_GPUTextureSamplerBinding *texture_sampler_bindings,
     Uint32 num_bindings)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2134,6 +2295,10 @@ void SDL_BindGPUVertexStorageTextures(
     SDL_GPUTexture *const *storage_textures,
     Uint32 num_bindings)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2169,6 +2334,10 @@ void SDL_BindGPUVertexStorageBuffers(
     SDL_GPUBuffer *const *storage_buffers,
     Uint32 num_bindings)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2203,6 +2372,10 @@ void SDL_BindGPUFragmentSamplers(
     const SDL_GPUTextureSamplerBinding *texture_sampler_bindings,
     Uint32 num_bindings)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2253,6 +2426,10 @@ void SDL_BindGPUFragmentStorageTextures(
     SDL_GPUTexture *const *storage_textures,
     Uint32 num_bindings)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2288,6 +2465,10 @@ void SDL_BindGPUFragmentStorageBuffers(
     SDL_GPUBuffer *const *storage_buffers,
     Uint32 num_bindings)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2324,6 +2505,10 @@ void SDL_DrawGPUIndexedPrimitives(
     Sint32 vertex_offset,
     Uint32 first_instance)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2351,6 +2536,10 @@ void SDL_DrawGPUPrimitives(
     Uint32 first_vertex,
     Uint32 first_instance)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2376,6 +2565,10 @@ void SDL_DrawGPUPrimitivesIndirect(
     Uint32 offset,
     Uint32 draw_count)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2404,6 +2597,10 @@ void SDL_DrawGPUIndexedPrimitivesIndirect(
     Uint32 offset,
     Uint32 draw_count)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2429,6 +2626,10 @@ void SDL_DrawGPUIndexedPrimitivesIndirect(
 void SDL_EndGPURenderPass(
     SDL_GPURenderPass *render_pass)
 {
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(render_pass == NULL) {
         SDL_InvalidParamError("render_pass");
         return;
@@ -2444,8 +2645,8 @@ void SDL_EndGPURenderPass(
     RENDERPASS_DEVICE->EndRenderPass(
         RENDERPASS_COMMAND_BUFFER);
 
+    commandBufferCommonHeader->render_pass.in_progress = false;
     if (RENDERPASS_DEVICE->debug_mode) {
-        commandBufferCommonHeader->render_pass.in_progress = false;
         for (Uint32 i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1)
         {
             commandBufferCommonHeader->render_pass.color_targets[i] = NULL;
@@ -2471,6 +2672,11 @@ SDL_GPUComputePass *SDL_BeginGPUComputePass(
     const SDL_GPUStorageBufferReadWriteBinding *storage_buffer_bindings,
     Uint32 num_storage_buffer_bindings)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return NULL;
+    }
+
     CommandBufferCommonHeader *commandBufferHeader;
 
     CHECK_PARAM(command_buffer == NULL) {
@@ -2528,8 +2734,8 @@ SDL_GPUComputePass *SDL_BeginGPUComputePass(
 
     commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
 
+    commandBufferHeader->compute_pass.in_progress = true;
     if (COMMAND_BUFFER_DEVICE->debug_mode) {
-        commandBufferHeader->compute_pass.in_progress = true;
 
         for (Uint32 i = 0; i < num_storage_texture_bindings; i += 1) {
             commandBufferHeader->compute_pass.read_write_storage_texture_bound[i] = true;
@@ -2547,6 +2753,10 @@ void SDL_BindGPUComputePipeline(
     SDL_GPUComputePass *compute_pass,
     SDL_GPUComputePipeline *compute_pipeline)
 {
+    if (compute_pass && ((CommandBufferCommonHeader *)COMPUTEPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(compute_pass == NULL) {
         SDL_InvalidParamError("compute_pass");
         return;
@@ -2576,6 +2786,10 @@ void SDL_BindGPUComputeSamplers(
     const SDL_GPUTextureSamplerBinding *texture_sampler_bindings,
     Uint32 num_bindings)
 {
+    if (compute_pass && ((CommandBufferCommonHeader *)COMPUTEPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(compute_pass == NULL) {
         SDL_InvalidParamError("compute_pass");
         return;
@@ -2618,6 +2832,10 @@ void SDL_BindGPUComputeStorageTextures(
     SDL_GPUTexture *const *storage_textures,
     Uint32 num_bindings)
 {
+    if (compute_pass && ((CommandBufferCommonHeader *)COMPUTEPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(compute_pass == NULL) {
         SDL_InvalidParamError("compute_pass");
         return;
@@ -2652,6 +2870,10 @@ void SDL_BindGPUComputeStorageBuffers(
     SDL_GPUBuffer *const *storage_buffers,
     Uint32 num_bindings)
 {
+    if (compute_pass && ((CommandBufferCommonHeader *)COMPUTEPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(compute_pass == NULL) {
         SDL_InvalidParamError("compute_pass");
         return;
@@ -2686,6 +2908,10 @@ void SDL_DispatchGPUCompute(
     Uint32 groupcount_y,
     Uint32 groupcount_z)
 {
+    if (compute_pass && ((CommandBufferCommonHeader *)COMPUTEPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(compute_pass == NULL) {
         SDL_InvalidParamError("compute_pass");
         return;
@@ -2709,6 +2935,10 @@ void SDL_DispatchGPUComputeIndirect(
     SDL_GPUBuffer *buffer,
     Uint32 offset)
 {
+    if (compute_pass && ((CommandBufferCommonHeader *)COMPUTEPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(compute_pass == NULL) {
         SDL_InvalidParamError("compute_pass");
         return;
@@ -2729,6 +2959,10 @@ void SDL_DispatchGPUComputeIndirect(
 void SDL_EndGPUComputePass(
     SDL_GPUComputePass *compute_pass)
 {
+    if (compute_pass && ((CommandBufferCommonHeader *)COMPUTEPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CommandBufferCommonHeader *commandBufferCommonHeader;
 
     CHECK_PARAM(compute_pass == NULL) {
@@ -2743,9 +2977,9 @@ void SDL_EndGPUComputePass(
     COMPUTEPASS_DEVICE->EndComputePass(
         COMPUTEPASS_COMMAND_BUFFER);
 
+    commandBufferCommonHeader = (CommandBufferCommonHeader *)COMPUTEPASS_COMMAND_BUFFER;
+    commandBufferCommonHeader->compute_pass.in_progress = false;
     if (COMPUTEPASS_DEVICE->debug_mode) {
-        commandBufferCommonHeader = (CommandBufferCommonHeader *)COMPUTEPASS_COMMAND_BUFFER;
-        commandBufferCommonHeader->compute_pass.in_progress = false;
         commandBufferCommonHeader->compute_pass.compute_pipeline = NULL;
         SDL_zeroa(commandBufferCommonHeader->compute_pass.sampler_bound);
         SDL_zeroa(commandBufferCommonHeader->compute_pass.read_only_storage_texture_bound);
@@ -2796,6 +3030,11 @@ void SDL_UnmapGPUTransferBuffer(
 SDL_GPUCopyPass *SDL_BeginGPUCopyPass(
     SDL_GPUCommandBuffer *command_buffer)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return NULL;
+    }
+
     CommandBufferCommonHeader *commandBufferHeader;
 
     CHECK_PARAM(command_buffer == NULL) {
@@ -2813,9 +3052,7 @@ SDL_GPUCopyPass *SDL_BeginGPUCopyPass(
 
     commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
 
-    if (COMMAND_BUFFER_DEVICE->debug_mode) {
-        commandBufferHeader->copy_pass.in_progress = true;
-    }
+    commandBufferHeader->copy_pass.in_progress = true;
 
     return (SDL_GPUCopyPass *)&(commandBufferHeader->copy_pass);
 }
@@ -2826,6 +3063,10 @@ void SDL_UploadToGPUTexture(
     const SDL_GPUTextureRegion *destination,
     bool cycle)
 {
+    if (copy_pass && ((CommandBufferCommonHeader *)COPYPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(copy_pass == NULL) {
         SDL_InvalidParamError("copy_pass");
         return;
@@ -2864,6 +3105,10 @@ void SDL_UploadToGPUBuffer(
     const SDL_GPUBufferRegion *destination,
     bool cycle)
 {
+    if (copy_pass && ((CommandBufferCommonHeader *)COPYPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(copy_pass == NULL) {
         SDL_InvalidParamError("copy_pass");
         return;
@@ -2905,6 +3150,10 @@ void SDL_CopyGPUTextureToTexture(
     Uint32 d,
     bool cycle)
 {
+    if (copy_pass && ((CommandBufferCommonHeader *)COPYPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(copy_pass == NULL) {
         SDL_InvalidParamError("copy_pass");
         return;
@@ -2954,6 +3203,10 @@ void SDL_CopyGPUBufferToBuffer(
     Uint32 size,
     bool cycle)
 {
+    if (copy_pass && ((CommandBufferCommonHeader *)COPYPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(copy_pass == NULL) {
         SDL_InvalidParamError("copy_pass");
         return;
@@ -2992,6 +3245,10 @@ void SDL_DownloadFromGPUTexture(
     const SDL_GPUTextureRegion *source,
     const SDL_GPUTextureTransferInfo *destination)
 {
+    if (copy_pass && ((CommandBufferCommonHeader *)COPYPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(copy_pass == NULL) {
         SDL_InvalidParamError("copy_pass");
         return;
@@ -3028,6 +3285,10 @@ void SDL_DownloadFromGPUBuffer(
     const SDL_GPUBufferRegion *source,
     const SDL_GPUTransferBufferLocation *destination)
 {
+    if (copy_pass && ((CommandBufferCommonHeader *)COPYPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(copy_pass == NULL) {
         SDL_InvalidParamError("copy_pass");
         return;
@@ -3062,6 +3323,10 @@ void SDL_DownloadFromGPUBuffer(
 void SDL_EndGPUCopyPass(
     SDL_GPUCopyPass *copy_pass)
 {
+    if (copy_pass && ((CommandBufferCommonHeader *)COPYPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
     CHECK_PARAM(copy_pass == NULL) {
         SDL_InvalidParamError("copy_pass");
         return;
@@ -3074,15 +3339,18 @@ void SDL_EndGPUCopyPass(
     COPYPASS_DEVICE->EndCopyPass(
         COPYPASS_COMMAND_BUFFER);
 
-    if (COPYPASS_DEVICE->debug_mode) {
-        ((CommandBufferCommonHeader *)COPYPASS_COMMAND_BUFFER)->copy_pass.in_progress = false;
-    }
+    ((CommandBufferCommonHeader *)COPYPASS_COMMAND_BUFFER)->copy_pass.in_progress = false;
 }
 
 void SDL_GenerateMipmapsForGPUTexture(
     SDL_GPUCommandBuffer *command_buffer,
     SDL_GPUTexture *texture)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
+
     CHECK_PARAM(command_buffer == NULL) {
         SDL_InvalidParamError("command_buffer");
         return;
@@ -3125,6 +3393,11 @@ void SDL_BlitGPUTexture(
     SDL_GPUCommandBuffer *command_buffer,
     const SDL_GPUBlitInfo *info)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
+
     CHECK_PARAM(command_buffer == NULL) {
         SDL_InvalidParamError("command_buffer");
         return;
@@ -3331,6 +3604,11 @@ bool SDL_AcquireGPUSwapchainTexture(
     Uint32 *swapchain_texture_width,
     Uint32 *swapchain_texture_height)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return false;
+    }
+
     CommandBufferCommonHeader *commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
 
     CHECK_PARAM(command_buffer == NULL) {
@@ -3384,6 +3662,11 @@ bool SDL_WaitAndAcquireGPUSwapchainTexture(
     Uint32 *swapchain_texture_width,
     Uint32 *swapchain_texture_height)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return false;
+    }
+
     CommandBufferCommonHeader *commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
 
     CHECK_PARAM(command_buffer == NULL) {
@@ -3418,6 +3701,11 @@ bool SDL_WaitAndAcquireGPUSwapchainTexture(
 bool SDL_SubmitGPUCommandBuffer(
     SDL_GPUCommandBuffer *command_buffer)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return false;
+    }
+
     CommandBufferCommonHeader *commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
 
     CHECK_PARAM(command_buffer == NULL) {
@@ -3445,6 +3733,11 @@ bool SDL_SubmitGPUCommandBuffer(
 SDL_GPUFence *SDL_SubmitGPUCommandBufferAndAcquireFence(
     SDL_GPUCommandBuffer *command_buffer)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return NULL;
+    }
+
     CommandBufferCommonHeader *commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
 
     CHECK_PARAM(command_buffer == NULL) {
@@ -3472,6 +3765,11 @@ SDL_GPUFence *SDL_SubmitGPUCommandBufferAndAcquireFence(
 bool SDL_CancelGPUCommandBuffer(
     SDL_GPUCommandBuffer *command_buffer)
 {
+    if (command_buffer && ((CommandBufferCommonHeader *)command_buffer)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return false;
+    }
+
     CommandBufferCommonHeader *commandBufferHeader = (CommandBufferCommonHeader *)command_buffer;
 
     CHECK_PARAM(command_buffer == NULL) {

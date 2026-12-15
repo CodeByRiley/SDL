@@ -1305,3 +1305,6 @@ SDL_DYNAPI_PROC(SDL_Surface*,SDL_RotateSurface,(SDL_Surface *a,float b),(a,b),re
 SDL_DYNAPI_PROC(SDL_Surface*,SDL_LoadSurface_IO,(SDL_IOStream *a,bool b),(a,b),return)
 SDL_DYNAPI_PROC(SDL_Surface*,SDL_LoadSurface,(const char *a),(a),return)
 SDL_DYNAPI_PROC(bool,SDL_SetWindowFillDocument,(SDL_Window *a,bool b),(a,b),return)
+SDL_DYNAPI_PROC(bool,SDL_SupportsPreparedGPUWork,(SDL_GPUDevice *a),(a),return)
+SDL_DYNAPI_PROC(bool,SDL_PrepareGPUWork,(SDL_GPUCommandBuffer **a,Uint64 *b),(a,b),return)
+SDL_DYNAPI_PROC(bool,SDL_CompleteGPUWork,(SDL_GPUDevice *a,Uint64 b,SDL_GPUFence **c),(a,b,c),return)

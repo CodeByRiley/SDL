@@ -90,6 +90,8 @@ typedef struct CommandBufferCommonHeader
     Pass copy_pass;
     bool swapchain_texture_acquired;
     bool submitted;
+    bool sealed;
+    SDL_ThreadID recordingThread;
     // used to avoid tripping assert on GenerateMipmaps
     bool ignore_render_pass_texture_validation;
 } CommandBufferCommonHeader;
@@ -663,8 +665,25 @@ void SDL_GPU_BlitCommon(
 
 typedef struct SDL_GPURenderer SDL_GPURenderer;
 
+// One committed offscreen buffer per device. All mutable fields are protected
+// by the backend submitLock. A helper can issue the work and leave its result
+// for the ticket owner without waiting for another CPU thread.
+typedef struct GPUPreparedSubmission
+{
+    SDL_Mutex *lock;
+    Uint64 sequence, ticket;
+    SDL_GPUCommandBuffer *pending;
+    SDL_GPUFence *fence;
+    char error[256];
+    bool (*Finalize)(SDL_GPUCommandBuffer **buffer);
+    bool (*Issue)(SDL_GPUCommandBuffer *buffer, SDL_GPUFence **fence, bool finalized);
+} GPUPreparedSubmission;
+
+extern void SDL_DrainPreparedGPUWork(GPUPreparedSubmission *slot);
+
 struct SDL_GPUDevice
 {
+    GPUPreparedSubmission *prepared;
     // Device
 
     void (*DestroyDevice)(SDL_GPUDevice *device);

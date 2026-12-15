@@ -986,6 +986,10 @@ struct D3D12Renderer
     SDL_Mutex *acquireCommandBufferLock;
     SDL_Mutex *acquireUniformBufferLock;
     SDL_Mutex *submitLock;
+    GPUPreparedSubmission prepared;
+    bool missingRetirementSignal;
+    bool testFailedSignal;
+    D3D12Fence *idleMarker;
     SDL_Mutex *windowLock;
     SDL_Mutex *fenceLock;
     SDL_Mutex *disposeLock;
@@ -1003,6 +1007,7 @@ struct D3D12CommandBuffer
     ID3D12GraphicsCommandList *graphicsCommandList;
     D3D12Fence *inFlightFence;
     bool autoReleaseFence;
+    bool discard;
 
     // Presentation data
     D3D12PresentData *presentDatas;
@@ -1766,15 +1771,30 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
     SDL_free(renderer);
 }
 
+static void D3D12_INTERNAL_PerformPendingDestroys(D3D12Renderer *renderer);
+static bool D3D12_INTERNAL_CleanCommandBuffer(D3D12Renderer *renderer, D3D12CommandBuffer *commandBuffer, bool cancel);
+
 static void D3D12_DestroyDevice(SDL_GPUDevice *device)
 {
     D3D12Renderer *renderer = (D3D12Renderer *)device->driverData;
 
-    // Release blit pipeline structures
-    D3D12_INTERNAL_ReleaseBlitPipelines((SDL_GPURenderer *)renderer);
+    // Destroying a still-live allocator after a failed idle wait is unsafe.
+    if (!D3D12_Wait((SDL_GPURenderer *)renderer)) {
+        if (SUCCEEDED(ID3D12Device_GetDeviceRemovedReason(renderer->device))) {
+            SDL_LogCritical(SDL_LOG_CATEGORY_GPU, "Retaining D3D12 device after unconfirmed idle: %s", SDL_GetError());
+            return;
+        }
+        for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; --i) {
+            renderer->submittedCommandBuffers[i]->discard = true;
+            D3D12_INTERNAL_CleanCommandBuffer(renderer, renderer->submittedCommandBuffers[i], false);
+        }
+        D3D12_INTERNAL_DestroyFence(renderer->idleMarker);
+        renderer->idleMarker = NULL;
+        D3D12_INTERNAL_PerformPendingDestroys(renderer);
+    }
 
-    // Flush any remaining GPU work...
-    D3D12_Wait((SDL_GPURenderer *)renderer);
+    D3D12_INTERNAL_ReleaseBlitPipelines((SDL_GPURenderer *)renderer);
+    D3D12_INTERNAL_PerformPendingDestroys(renderer);
 
     // Release window data
     for (Sint32 i = renderer->claimedWindowCount - 1; i >= 0; i -= 1) {
@@ -6805,7 +6825,9 @@ static bool D3D12_INTERNAL_ResizeSwapchain(
     D3D12WindowData *windowData)
 {
     // Wait so we don't release in-flight views
-    D3D12_Wait((SDL_GPURenderer *)renderer);
+    if (!D3D12_Wait((SDL_GPURenderer *)renderer)) {
+        return false;
+    }
 
     // Present a black screen
     renderer->commandQueue->PresentX(0, NULL, NULL);
@@ -6946,7 +6968,9 @@ static bool D3D12_INTERNAL_ResizeSwapchain(
     D3D12WindowData *windowData)
 {
     // Wait so we don't release in-flight views
-    D3D12_Wait((SDL_GPURenderer *)renderer);
+    if (!D3D12_Wait((SDL_GPURenderer *)renderer)) {
+        return false;
+    }
 
     // Release views and clean up
     for (Uint32 i = 0; i < windowData->swapchainTextureCount; i += 1) {
@@ -7242,7 +7266,9 @@ static void D3D12_ReleaseWindow(
         return;
     }
 
-    D3D12_Wait(driverData);
+    if (!D3D12_Wait(driverData) && SUCCEEDED(ID3D12Device_GetDeviceRemovedReason(renderer->device))) {
+        return;
+    }
 
     for (Uint32 i = 0; i < MAX_FRAMES_IN_FLIGHT; i += 1) {
         if (windowData->inFlightFences[i] != NULL) {
@@ -7294,7 +7320,9 @@ static bool D3D12_SetSwapchainParameters(
     if (
         swapchainComposition != windowData->swapchainComposition ||
         presentMode != windowData->present_mode) {
-        D3D12_Wait(driverData);
+        if (!D3D12_Wait(driverData)) {
+            return false;
+        }
 
         // Recreate the swapchain
         D3D12_INTERNAL_DestroySwapchain(
@@ -7881,7 +7909,7 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
 
     // Perform deferred texture data copies
     for (i = 0; i < commandBuffer->textureDownloadCount; i += 1) {
-        if (!cancel) {
+        if (!cancel && !commandBuffer->discard) {
             result &= D3D12_INTERNAL_CopyTextureDownload(
                 commandBuffer,
                 commandBuffer->textureDownloads[i]);
@@ -7894,14 +7922,16 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
         return false;
     }
 
-    res = ID3D12CommandAllocator_Reset(commandBuffer->commandAllocator);
-    CHECK_D3D12_ERROR_AND_RETURN("Could not reset command allocator", false);
+    if (!commandBuffer->discard) {
+        res = ID3D12CommandAllocator_Reset(commandBuffer->commandAllocator);
+        CHECK_D3D12_ERROR_AND_RETURN("Could not reset command allocator", false);
 
-    res = ID3D12GraphicsCommandList_Reset(
-        commandBuffer->graphicsCommandList,
-        commandBuffer->commandAllocator,
-        NULL);
-    CHECK_D3D12_ERROR_AND_RETURN("Could not reset command list", false);
+        res = ID3D12GraphicsCommandList_Reset(
+            commandBuffer->graphicsCommandList,
+            commandBuffer->commandAllocator,
+            NULL);
+        CHECK_D3D12_ERROR_AND_RETURN("Could not reset command list", false);
+    }
 
     // Return descriptor heaps to pool, pools own their own locks
     for (i = 0; i < commandBuffer->usedDescriptorHeapCount; i += 1) {
@@ -7965,6 +7995,21 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
         commandBuffer->inFlightFence = NULL;
     }
 
+    // Remove this command buffer from the submitted list
+    if (!cancel) {
+        for (i = 0; i < renderer->submittedCommandBufferCount; i += 1) {
+            if (renderer->submittedCommandBuffers[i] == commandBuffer) {
+                renderer->submittedCommandBuffers[i] = renderer->submittedCommandBuffers[renderer->submittedCommandBufferCount - 1];
+                renderer->submittedCommandBufferCount -= 1;
+            }
+        }
+    }
+
+    if (commandBuffer->discard) {
+        D3D12_INTERNAL_DestroyCommandBuffer(commandBuffer);
+        return result;
+    }
+
     // Return command buffer to pool
     SDL_LockMutex(renderer->acquireCommandBufferLock);
 
@@ -7980,29 +8025,15 @@ static bool D3D12_INTERNAL_CleanCommandBuffer(
 
     SDL_UnlockMutex(renderer->acquireCommandBufferLock);
 
-    // Remove this command buffer from the submitted list
-    if (!cancel) {
-        for (i = 0; i < renderer->submittedCommandBufferCount; i += 1) {
-            if (renderer->submittedCommandBuffers[i] == commandBuffer) {
-                renderer->submittedCommandBuffers[i] = renderer->submittedCommandBuffers[renderer->submittedCommandBufferCount - 1];
-                renderer->submittedCommandBufferCount -= 1;
-            }
-        }
-    }
-
     return true;
 }
 
-static bool D3D12_INTERNAL_Submit(
-    SDL_GPUCommandBuffer *commandBuffer,
-    SDL_GPUFence **fence)
+// The recording thread owns uniform mappings, barriers and Close. The caller
+// holds submitLock through execution, presentation and retirement.
+static bool D3D12_INTERNAL_FinalizeSubmission(D3D12CommandBuffer *d3d12CommandBuffer)
 {
-    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
     D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
-    ID3D12CommandList *commandLists[1];
     HRESULT res;
-
-    SDL_LockMutex(renderer->submitLock);
 
     // Unmap uniform buffers
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
@@ -8052,57 +8083,97 @@ static bool D3D12_INTERNAL_Submit(
 #endif
     CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
 
-    res = ID3D12GraphicsCommandList_QueryInterface(
-        d3d12CommandBuffer->graphicsCommandList,
-        D3D_GUID(D3D_IID_ID3D12CommandList),
-        (void **)&commandLists[0]);
-    if (FAILED(res)) {
-        SDL_UnlockMutex(renderer->submitLock);
-        CHECK_D3D12_ERROR_AND_RETURN("Failed to convert command list!", false);
+    return true;
+}
+
+// Called by the recording thread under submitLock. Clearing *buffer marks
+// the point after which failure consumes the recording.
+static bool D3D12_PrepareOffscreen(SDL_GPUCommandBuffer **buffer)
+{
+    D3D12CommandBuffer *cb = (D3D12CommandBuffer *)*buffer;
+    if (cb->presentDataCount) {
+        return SDL_SetError("Swapchain work requires synchronous submission");
     }
-
-    // Submit the command list to the queue
-    ID3D12CommandQueue_ExecuteCommandLists(
-        renderer->commandQueue,
-        1,
-        commandLists);
-
-    ID3D12CommandList_Release(commandLists[0]);
-
-    // Acquire a fence and set it to the in-flight fence
-    d3d12CommandBuffer->inFlightFence = D3D12_INTERNAL_AcquireFence(renderer);
-    if (!d3d12CommandBuffer->inFlightFence) {
-        SDL_UnlockMutex(renderer->submitLock);
+    *buffer = NULL;
+    if (!D3D12_INTERNAL_FinalizeSubmission(cb)) {
+        cb->discard = true;
+        cb->autoReleaseFence = false;
+        D3D12_INTERNAL_CleanCommandBuffer(cb->renderer, cb, true);
         return false;
     }
+    return true;
+}
 
-    // Return the fence while submitLock is held, another thread could
-    // recycle this command buffer as soon as the lock is released.
-    if (fence) {
-        *fence = (SDL_GPUFence *)d3d12CommandBuffer->inFlightFence;
+// A failed presented list never reaches Present's normal GetBuffer release.
+static void D3D12_INTERNAL_DropPresentReferences(D3D12CommandBuffer *cb)
+{
+#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+    for (Uint32 i = 0; i < cb->presentDataCount; ++i) {
+        D3D12PresentData *data = &cb->presentDatas[i];
+        ID3D12Resource_Release(data->windowData->textureContainers[data->swapchainImageIndex].activeTexture->resource);
+    }
+#endif
+    cb->presentDataCount = 0;
+}
+
+static bool D3D12_INTERNAL_Submit(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUFence **fence,
+    bool finalized)
+{
+    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
+    D3D12Renderer *renderer = d3d12CommandBuffer->renderer;
+    ID3D12CommandList *commandLists[1];
+    HRESULT res;
+
+    SDL_LockMutex(renderer->submitLock);
+    SDL_DrainPreparedGPUWork(&renderer->prepared);
+
+    if (!finalized && !D3D12_INTERNAL_FinalizeSubmission(d3d12CommandBuffer)) {
+        d3d12CommandBuffer->discard = true;
+        goto unexecuted;
     }
 
-    // Mark that a fence should be signaled after command list execution
-    res = ID3D12CommandQueue_Signal(
-        renderer->commandQueue,
-        d3d12CommandBuffer->inFlightFence->handle,
-        D3D12_FENCE_SIGNAL_VALUE);
+    if (renderer->missingRetirementSignal) {
+        SDL_SetError("Previous GPU retirement signal failed; wait for GPU idle or recreate the device");
+        goto unexecuted;
+    }
+    // Reserve every retirement record before ExecuteCommandLists. After that
+    // call only a queue completion signal (or confirmed removal) proves safety.
+    if (renderer->submittedCommandBufferCount == renderer->submittedCommandBufferCapacity) {
+        Uint32 capacity = renderer->submittedCommandBufferCount + 1;
+        D3D12CommandBuffer **buffers = SDL_realloc(renderer->submittedCommandBuffers, sizeof(*buffers) * capacity);
+        if (!buffers) {
+            goto unexecuted;
+        }
+        renderer->submittedCommandBuffers = buffers;
+        renderer->submittedCommandBufferCapacity = capacity;
+    }
+    d3d12CommandBuffer->inFlightFence = D3D12_INTERNAL_AcquireFence(renderer);
+    if (!d3d12CommandBuffer->inFlightFence) {
+        goto unexecuted;
+    }
+    renderer->submittedCommandBuffers[renderer->submittedCommandBufferCount++] = d3d12CommandBuffer;
+    commandLists[0] = (ID3D12CommandList *)d3d12CommandBuffer->graphicsCommandList;
+    ID3D12CommandQueue_ExecuteCommandLists(renderer->commandQueue, 1, commandLists);
+    if (finalized && renderer->testFailedSignal) {
+        renderer->testFailedSignal = false;
+        res = E_FAIL;
+    } else {
+        res = ID3D12CommandQueue_Signal(renderer->commandQueue, d3d12CommandBuffer->inFlightFence->handle, D3D12_FENCE_SIGNAL_VALUE);
+    }
     if (FAILED(res)) {
+        renderer->missingRetirementSignal = true;
+        // Keep the registered list and its unsignalled fence until an explicit
+        // queue-idle marker succeeds. Never expose that fence to a waiter.
+        D3D12_INTERNAL_DropPresentReferences(d3d12CommandBuffer);
         SDL_UnlockMutex(renderer->submitLock);
-        CHECK_D3D12_ERROR_AND_RETURN("Failed to enqueue fence signal!", false);
+        CHECK_D3D12_ERROR_AND_RETURN("Failed to enqueue retirement signal", false);
     }
-
-    // Mark the command buffer as submitted
-    if (renderer->submittedCommandBufferCount + 1 >= renderer->submittedCommandBufferCapacity) {
-        renderer->submittedCommandBufferCapacity = renderer->submittedCommandBufferCount + 1;
-
-        renderer->submittedCommandBuffers = (D3D12CommandBuffer **)SDL_realloc(
-            renderer->submittedCommandBuffers,
-            sizeof(D3D12CommandBuffer *) * renderer->submittedCommandBufferCapacity);
+    D3D12Fence *callerFence = d3d12CommandBuffer->inFlightFence;
+    if (fence) {
+        (void)SDL_AtomicIncRef(&callerFence->referenceCount);
     }
-
-    renderer->submittedCommandBuffers[renderer->submittedCommandBufferCount] = d3d12CommandBuffer;
-    renderer->submittedCommandBufferCount += 1;
 
     bool result = true;
 
@@ -8175,24 +8246,35 @@ static bool D3D12_INTERNAL_Submit(
 
     D3D12_INTERNAL_PerformPendingDestroys(renderer);
 
+    if (fence) {
+        if (result) {
+            *fence = (SDL_GPUFence *)callerFence;
+        } else {
+            D3D12_ReleaseFence((SDL_GPURenderer *)renderer, (SDL_GPUFence *)callerFence);
+        }
+    }
     SDL_UnlockMutex(renderer->submitLock);
-
     return result;
+
+unexecuted:
+    D3D12_INTERNAL_DropPresentReferences(d3d12CommandBuffer);
+    d3d12CommandBuffer->autoReleaseFence = false;
+    D3D12_INTERNAL_CleanCommandBuffer(renderer, d3d12CommandBuffer, true);
+    SDL_UnlockMutex(renderer->submitLock);
+    return false;
 }
 
 static bool D3D12_Submit(
     SDL_GPUCommandBuffer *commandBuffer)
 {
-    return D3D12_INTERNAL_Submit(commandBuffer, NULL);
+    return D3D12_INTERNAL_Submit(commandBuffer, NULL, false);
 }
 
 static SDL_GPUFence *D3D12_SubmitAndAcquireFence(
     SDL_GPUCommandBuffer *commandBuffer)
 {
-    D3D12CommandBuffer *d3d12CommandBuffer = (D3D12CommandBuffer *)commandBuffer;
     SDL_GPUFence *fence = NULL;
-    d3d12CommandBuffer->autoReleaseFence = false;
-    if (!D3D12_INTERNAL_Submit(commandBuffer, &fence)) {
+    if (!D3D12_INTERNAL_Submit(commandBuffer, &fence, false)) {
         return NULL;
     }
     return fence;
@@ -8225,40 +8307,39 @@ static bool D3D12_Wait(
     SDL_GPURenderer *driverData)
 {
     D3D12Renderer *renderer = (D3D12Renderer *)driverData;
-    D3D12Fence *fence = D3D12_INTERNAL_AcquireFence(renderer);
-    if (!fence) {
-        return false;
-    }
-    HRESULT res;
-
     SDL_LockMutex(renderer->submitLock);
-
+    SDL_DrainPreparedGPUWork(&renderer->prepared);
     if (renderer->commandQueue) {
-        // Insert a signal into the end of the command queue...
-        ID3D12CommandQueue_Signal(
-            renderer->commandQueue,
-            fence->handle,
-            D3D12_FENCE_SIGNAL_VALUE);
-
-        // ...and then block on it.
-        if (ID3D12Fence_GetCompletedValue(fence->handle) != D3D12_FENCE_SIGNAL_VALUE) {
-            res = ID3D12Fence_SetEventOnCompletion(
-                fence->handle,
-                D3D12_FENCE_SIGNAL_VALUE,
-                fence->event);
-            CHECK_D3D12_ERROR_AND_RETURN("Setting fence event failed", false);
-
-            DWORD waitResult = WaitForSingleObject(fence->event, INFINITE);
-            if (waitResult == WAIT_FAILED) {
+        // A successful marker covers even an executed list whose own Signal
+        // failed. Keep the marker on an event-registration failure for retry.
+        HRESULT res;
+        if (!renderer->idleMarker) {
+            D3D12Fence *marker = D3D12_INTERNAL_AcquireFence(renderer);
+            if (!marker) {
                 SDL_UnlockMutex(renderer->submitLock);
-                SET_STRING_ERROR_AND_RETURN("Wait failed", false); // TODO: is there a better way to report this?
+                return false;
             }
+            res = ID3D12CommandQueue_Signal(renderer->commandQueue, marker->handle, D3D12_FENCE_SIGNAL_VALUE);
+            if (FAILED(res)) {
+                D3D12_ReleaseFence(driverData, (SDL_GPUFence *)marker);
+                SDL_UnlockMutex(renderer->submitLock);
+                CHECK_D3D12_ERROR_AND_RETURN("Failed to enqueue idle signal", false);
+            }
+            renderer->idleMarker = marker;
         }
+        // A NULL event requests a synchronous wait. Removal reports UINT64_MAX,
+        // which is not proof that user readbacks completed successfully.
+        D3D12Fence *marker = renderer->idleMarker;
+        res = ID3D12Fence_SetEventOnCompletion(marker->handle, D3D12_FENCE_SIGNAL_VALUE, NULL);
+        if (FAILED(res) || ID3D12Fence_GetCompletedValue(marker->handle) != D3D12_FENCE_SIGNAL_VALUE) {
+            renderer->missingRetirementSignal = true;
+            SDL_UnlockMutex(renderer->submitLock);
+            return SDL_SetError("D3D12 queue idle completion unavailable (HRESULT 0x%08x)", (unsigned int)res);
+        }
+        D3D12_ReleaseFence(driverData, (SDL_GPUFence *)marker);
+        renderer->idleMarker = NULL;
+        renderer->missingRetirementSignal = false;
     }
-
-    D3D12_ReleaseFence(
-        (SDL_GPURenderer *)renderer,
-        (SDL_GPUFence *)fence);
 
     bool result = true;
 
@@ -8286,6 +8367,7 @@ static bool D3D12_WaitForFences(
     HRESULT res;
 
     SDL_LockMutex(renderer->submitLock);
+    SDL_DrainPreparedGPUWork(&renderer->prepared);
 
     for (Uint32 i = 0; i < numFences; i += 1) {
         fence = (D3D12Fence *)fences[i];
@@ -8294,7 +8376,11 @@ static bool D3D12_WaitForFences(
             fence->handle,
             D3D12_FENCE_SIGNAL_VALUE,
             fence->event);
-        CHECK_D3D12_ERROR_AND_RETURN("Setting fence event failed", false);
+        if (FAILED(res)) {
+            SDL_stack_free(events);
+            SDL_UnlockMutex(renderer->submitLock);
+            CHECK_D3D12_ERROR_AND_RETURN("Setting fence event failed", false);
+        }
 
         events[i] = fence->event;
     }
@@ -8306,6 +8392,7 @@ static bool D3D12_WaitForFences(
         INFINITE);
 
     if (waitResult == WAIT_FAILED) {
+        SDL_stack_free(events);
         SDL_UnlockMutex(renderer->submitLock);
         SET_STRING_ERROR_AND_RETURN("Wait failed", false); // TODO: is there a better way to report this?
     }
@@ -9043,6 +9130,9 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
 
     renderer = (D3D12Renderer *)SDL_calloc(1, sizeof(D3D12Renderer));
 
+    // Debug-device fault injection exercises the interval after Execute and before Signal.
+    renderer->testFailedSignal = debugMode && SDL_GetBooleanProperty(props, "EmbersWake.gpu.test_failed_signal", false);
+
     bool hasDxgiDebug = false;
 #if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
     // Load the DXGI library
@@ -9618,6 +9708,7 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
     renderer->acquireCommandBufferLock = SDL_CreateMutex();
     renderer->acquireUniformBufferLock = SDL_CreateMutex();
     renderer->submitLock = SDL_CreateMutex();
+    renderer->prepared.lock = renderer->submitLock;
     renderer->windowLock = SDL_CreateMutex();
     renderer->fenceLock = SDL_CreateMutex();
     renderer->disposeLock = SDL_CreateMutex();
@@ -9675,6 +9766,9 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
     }
 
     ASSIGN_DRIVER(D3D12)
+    result->prepared = &renderer->prepared;
+    renderer->prepared.Finalize = D3D12_PrepareOffscreen;
+    renderer->prepared.Issue = D3D12_INTERNAL_Submit;
     result->driverData = (SDL_GPURenderer *)renderer;
     result->shader_formats = shaderFormats;
     result->debug_mode = debugMode;

@@ -4364,6 +4364,17 @@ extern SDL_DECLSPEC bool SDLCALL SDL_WaitAndAcquireGPUSwapchainTexture(
     Uint32 *swapchain_texture_width,
     Uint32 *swapchain_texture_height);
 
+/** Query the loaded backend for the EmbersWake single-slot offscreen extension. */
+extern SDL_DECLSPEC bool SDLCALL SDL_SupportsPreparedGPUWork(SDL_GPUDevice *device);
+/** On success consume *buffer and publish a device-local ticket. A non-NULL
+ * buffer on failure remains owned by the recorder, suitable for synchronous
+ * fallback. A NULL buffer on failure was consumed during finalisation. */
+extern SDL_DECLSPEC bool SDLCALL SDL_PrepareGPUWork(SDL_GPUCommandBuffer **buffer, Uint64 *ticket);
+/** Consume a ticket on any thread. Successful completion transfers one fence
+ * reference if requested. Passing NULL relinquishes the result and still
+ * submits the committed work. Join all callers before destroying the device. */
+extern SDL_DECLSPEC bool SDLCALL SDL_CompleteGPUWork(SDL_GPUDevice *device, Uint64 ticket, SDL_GPUFence **fence);
+
 /**
  * Submits a command buffer so its commands can be processed on the GPU.
  *

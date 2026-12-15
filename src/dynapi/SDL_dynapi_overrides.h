@@ -1297,3 +1297,6 @@
 #define SDL_LoadSurface_IO SDL_LoadSurface_IO_REAL
 #define SDL_LoadSurface SDL_LoadSurface_REAL
 #define SDL_SetWindowFillDocument SDL_SetWindowFillDocument_REAL
+#define SDL_SupportsPreparedGPUWork SDL_SupportsPreparedGPUWork_REAL
+#define SDL_PrepareGPUWork SDL_PrepareGPUWork_REAL
+#define SDL_CompleteGPUWork SDL_CompleteGPUWork_REAL

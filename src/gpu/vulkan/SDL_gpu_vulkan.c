@@ -1209,6 +1209,8 @@ struct VulkanRenderer
     SDL_Mutex *allocatorLock;
     SDL_Mutex *disposeLock;
     SDL_Mutex *submitLock;
+    GPUPreparedSubmission prepared;
+    bool submissionFailed; // A lost queue or unissued relocation requires device recreation.
     SDL_Mutex *acquireCommandBufferLock;
     SDL_Mutex *acquireUniformBufferLock;
     SDL_Mutex *renderPassFetchLock;
@@ -4979,13 +4981,26 @@ static bool VULKAN_INTERNAL_EndCommandBuffer(
     return true;
 }
 
+static void VULKAN_INTERNAL_CleanCommandBuffer(VulkanRenderer *renderer, VulkanCommandBuffer *commandBuffer, bool cancel);
+static void VULKAN_INTERNAL_PerformPendingDestroys(VulkanRenderer *renderer);
+
 static void VULKAN_DestroyDevice(
     SDL_GPUDevice *device)
 {
     VulkanRenderer *renderer = (VulkanRenderer *)device->driverData;
     VulkanMemorySubAllocator *allocator;
 
-    VULKAN_Wait(device->driverData);
+    if (!VULKAN_Wait(device->driverData)) {
+        VkResult idle = renderer->vkDeviceWaitIdle(renderer->logicalDevice);
+        if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
+            SDL_LogCritical(SDL_LOG_CATEGORY_GPU, "Retaining Vulkan device after unconfirmed idle");
+            return;
+        }
+        for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; --i) {
+            VULKAN_INTERNAL_CleanCommandBuffer(renderer, renderer->submittedCommandBuffers[i], false);
+        }
+        VULKAN_INTERNAL_PerformPendingDestroys(renderer);
+    }
 
     for (Sint32 i = renderer->claimedWindowCount - 1; i >= 0; i -= 1) {
         VULKAN_ReleaseWindow(device->driverData, renderer->claimedWindows[i]->window);
@@ -10720,6 +10735,10 @@ static bool VULKAN_WaitForFences(
         vkFences[i] = ((VulkanFenceHandle *)fences[i])->fence;
     }
 
+    SDL_LockMutex(renderer->submitLock);
+    SDL_DrainPreparedGPUWork(&renderer->prepared);
+    SDL_UnlockMutex(renderer->submitLock);
+
     result = renderer->vkWaitForFences(
         renderer->logicalDevice,
         numFences,
@@ -10762,6 +10781,7 @@ static bool VULKAN_Wait(
     Sint32 i;
 
     SDL_LockMutex(renderer->submitLock);
+    SDL_DrainPreparedGPUWork(&renderer->prepared);
 
     result = renderer->vkDeviceWaitIdle(renderer->logicalDevice);
 
@@ -10786,56 +10806,23 @@ static bool VULKAN_Wait(
     return true;
 }
 
-static SDL_GPUFence *VULKAN_SubmitAndAcquireFence(
-    SDL_GPUCommandBuffer *commandBuffer)
-{
-    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
-    vulkanCommandBuffer->autoReleaseFence = false;
-    if (!VULKAN_Submit(commandBuffer)) {
-        return NULL;
-    }
-    return (SDL_GPUFence *)vulkanCommandBuffer->inFlightFence;
-}
-
 static void VULKAN_INTERNAL_ReleaseCommandBuffer(VulkanCommandBuffer *vulkanCommandBuffer)
 {
     VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
-
-    if (renderer->submittedCommandBufferCount + 1 >= renderer->submittedCommandBufferCapacity) {
-        renderer->submittedCommandBufferCapacity = renderer->submittedCommandBufferCount + 1;
-
-        renderer->submittedCommandBuffers = SDL_realloc(
-            renderer->submittedCommandBuffers,
-            sizeof(VulkanCommandBuffer *) * renderer->submittedCommandBufferCapacity);
-    }
 
     renderer->submittedCommandBuffers[renderer->submittedCommandBufferCount] = vulkanCommandBuffer;
     renderer->submittedCommandBufferCount += 1;
 }
 
-static bool VULKAN_Submit(
-    SDL_GPUCommandBuffer *commandBuffer)
+// Finalise on the recording thread. Keep submitLock until the queue accepts
+// the defrag copies because recording them can publish new active resources.
+static bool VULKAN_INTERNAL_FinalizeSubmission(
+    VulkanCommandBuffer *vulkanCommandBuffer,
+    bool performCleanups)
 {
-    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
     VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
-    VkSubmitInfo submitInfo;
-    VkPresentInfoKHR presentInfo;
-    VulkanPresentData *presentData;
-    VkResult vulkanResult, presentResult = VK_SUCCESS;
-    VkPipelineStageFlags waitStages[MAX_PRESENT_COUNT];
     Uint32 swapchainImageIndex;
     VulkanTextureSubresource *swapchainTextureSubresource;
-    VulkanMemorySubAllocator *allocator;
-    bool performCleanups =
-        (renderer->claimedWindowCount > 0 && vulkanCommandBuffer->swapchainRequested) ||
-        renderer->claimedWindowCount == 0;
-
-    SDL_LockMutex(renderer->submitLock);
-
-    // FIXME: Can this just be permanent?
-    for (Uint32 i = 0; i < MAX_PRESENT_COUNT; i += 1) {
-        waitStages[i] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    }
 
     for (Uint32 j = 0; j < vulkanCommandBuffer->presentDataCount; j += 1) {
         swapchainImageIndex = vulkanCommandBuffer->presentDatas[j].swapchainImageIndex;
@@ -10860,13 +10847,100 @@ static bool VULKAN_Submit(
         }
     }
 
-    if (!VULKAN_INTERNAL_EndCommandBuffer(renderer, vulkanCommandBuffer)) {
+    return VULKAN_INTERNAL_EndCommandBuffer(renderer, vulkanCommandBuffer);
+}
+
+// Called by the recording thread under submitLock. Clearing *buffer marks
+// the point after which failure consumes the recording.
+static bool VULKAN_PrepareOffscreen(SDL_GPUCommandBuffer **buffer)
+{
+    VulkanCommandBuffer *cb = (VulkanCommandBuffer *)*buffer;
+    VulkanRenderer *renderer = cb->renderer;
+    if (cb->swapchainRequested || cb->presentDataCount) {
+        return SDL_SetError("Swapchain work requires synchronous submission");
+    }
+    // Defrag publishes active replacements during recording. Keep that transaction
+    // on the synchronous path, with its transfer barriers and queue issue under
+    // one submitLock acquisition. The caller retains its recording for fallback.
+    if (renderer->submissionFailed) {
+        return SDL_SetError("Vulkan queue requires device recreation");
+    }
+    SDL_LockMutex(renderer->windowLock);
+    bool headless = renderer->claimedWindowCount == 0;
+    SDL_UnlockMutex(renderer->windowLock);
+    SDL_LockMutex(renderer->allocatorLock);
+    bool needsDefrag = headless && renderer->allocationsToDefragCount && !renderer->defragInProgress;
+    SDL_UnlockMutex(renderer->allocatorLock);
+    if (needsDefrag) {
+        return SDL_SetError("Vulkan memory defragmentation requires synchronous submission");
+    }
+    *buffer = NULL;
+    if (!VULKAN_INTERNAL_FinalizeSubmission(cb, false)) {
+        cb->autoReleaseFence = false;
+        VULKAN_INTERNAL_CleanCommandBuffer(renderer, cb, true);
+        return false;
+    }
+    return true;
+}
+
+static bool VULKAN_INTERNAL_Submit(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUFence **fence,
+    bool finalized)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+    VkSubmitInfo submitInfo;
+    VkPresentInfoKHR presentInfo;
+    VulkanPresentData *presentData;
+    VkResult vulkanResult, presentResult = VK_SUCCESS;
+    VkPipelineStageFlags waitStages[MAX_PRESENT_COUNT];
+    VulkanMemorySubAllocator *allocator;
+    SDL_LockMutex(renderer->submitLock);
+    SDL_DrainPreparedGPUWork(&renderer->prepared);
+    if (renderer->submissionFailed) {
+        vulkanCommandBuffer->autoReleaseFence = false;
+        VULKAN_INTERNAL_CleanCommandBuffer(renderer, vulkanCommandBuffer, true);
+        SDL_UnlockMutex(renderer->submitLock);
+        return SDL_SetError("Vulkan queue requires device recreation");
+    }
+    // windowLock only protects registry edits; no window callback runs here.
+    SDL_LockMutex(renderer->windowLock);
+    bool performCleanups = renderer->claimedWindowCount == 0 || vulkanCommandBuffer->swapchainRequested;
+    SDL_UnlockMutex(renderer->windowLock);
+
+    // Reserve the retirement entry before recording a relocation or issuing work.
+    if (renderer->submittedCommandBufferCount == renderer->submittedCommandBufferCapacity) {
+        Uint32 capacity = renderer->submittedCommandBufferCount + 1;
+        VulkanCommandBuffer **buffers = SDL_realloc(renderer->submittedCommandBuffers, sizeof(*buffers) * capacity);
+        if (!buffers) {
+            vulkanCommandBuffer->autoReleaseFence = false;
+            VULKAN_INTERNAL_CleanCommandBuffer(renderer, vulkanCommandBuffer, true);
+            SDL_UnlockMutex(renderer->submitLock);
+            return false;
+        }
+        renderer->submittedCommandBuffers = buffers;
+        renderer->submittedCommandBufferCapacity = capacity;
+    }
+
+    // FIXME: Can this just be permanent?
+    for (Uint32 i = 0; i < MAX_PRESENT_COUNT; i += 1) {
+        waitStages[i] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    }
+
+    if (!finalized && !VULKAN_INTERNAL_FinalizeSubmission(vulkanCommandBuffer, performCleanups)) {
+        renderer->submissionFailed = vulkanCommandBuffer->isDefrag || vulkanCommandBuffer->presentDataCount;
+        vulkanCommandBuffer->autoReleaseFence = false;
+        VULKAN_INTERNAL_CleanCommandBuffer(renderer, vulkanCommandBuffer, true);
         SDL_UnlockMutex(renderer->submitLock);
         return false;
     }
 
     vulkanCommandBuffer->inFlightFence = VULKAN_INTERNAL_AcquireFenceFromPool(renderer);
     if (vulkanCommandBuffer->inFlightFence == NULL) {
+        renderer->submissionFailed = vulkanCommandBuffer->isDefrag || vulkanCommandBuffer->presentDataCount;
+        vulkanCommandBuffer->autoReleaseFence = false;
+        VULKAN_INTERNAL_CleanCommandBuffer(renderer, vulkanCommandBuffer, true);
         SDL_UnlockMutex(renderer->submitLock);
         return false;
     }
@@ -10892,6 +10966,16 @@ static bool VULKAN_Submit(
         vulkanCommandBuffer->inFlightFence->fence);
 
     if (vulkanResult != VK_SUCCESS) {
+        // VK_ERROR_DEVICE_LOST gives no useful execution result. Preserve the
+        // submission until device teardown. Never issue users of a replacement
+        // if the queue refused the command buffer containing its relocation.
+        renderer->submissionFailed = vulkanResult == VK_ERROR_DEVICE_LOST ||
+            vulkanCommandBuffer->isDefrag || vulkanCommandBuffer->presentDataCount;
+        if (vulkanResult == VK_ERROR_DEVICE_LOST) {
+            VULKAN_INTERNAL_ReleaseCommandBuffer(vulkanCommandBuffer);
+        } else {
+            VULKAN_INTERNAL_CleanCommandBuffer(renderer, vulkanCommandBuffer, true);
+        }
         SDL_UnlockMutex(renderer->submitLock);
         CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
     }
@@ -10984,12 +11068,30 @@ static bool VULKAN_Submit(
         VULKAN_INTERNAL_PerformPendingDestroys(renderer);
     }
 
+    // Transfer the fence reference before another submission can recycle this buffer.
+    if (fence) {
+        (void)SDL_AtomicIncRef(&vulkanCommandBuffer->inFlightFence->referenceCount);
+        *fence = (SDL_GPUFence *)vulkanCommandBuffer->inFlightFence;
+    }
+
     // Mark command buffer as submitted
     VULKAN_INTERNAL_ReleaseCommandBuffer(vulkanCommandBuffer);
 
     SDL_UnlockMutex(renderer->submitLock);
 
     return true;
+}
+
+static bool VULKAN_Submit(SDL_GPUCommandBuffer *commandBuffer)
+{
+    return VULKAN_INTERNAL_Submit(commandBuffer, NULL, false);
+}
+
+static SDL_GPUFence *VULKAN_SubmitAndAcquireFence(SDL_GPUCommandBuffer *commandBuffer)
+{
+    SDL_GPUFence *fence = NULL;
+    VULKAN_INTERNAL_Submit(commandBuffer, &fence, false);
+    return fence;
 }
 
 static bool VULKAN_Cancel(
@@ -12921,6 +13023,9 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
     // FIXME: just move this into this function
     result = (SDL_GPUDevice *)SDL_calloc(1, sizeof(SDL_GPUDevice));
     ASSIGN_DRIVER(VULKAN)
+    result->prepared = &renderer->prepared;
+    renderer->prepared.Finalize = VULKAN_PrepareOffscreen;
+    renderer->prepared.Issue = VULKAN_INTERNAL_Submit;
 
     result->driverData = (SDL_GPURenderer *)renderer;
     result->shader_formats = SDL_GPU_SHADERFORMAT_SPIRV;
@@ -12939,6 +13044,7 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
     renderer->allocatorLock = SDL_CreateMutex();
     renderer->disposeLock = SDL_CreateMutex();
     renderer->submitLock = SDL_CreateMutex();
+    renderer->prepared.lock = renderer->submitLock;
     renderer->acquireCommandBufferLock = SDL_CreateMutex();
     renderer->acquireUniformBufferLock = SDL_CreateMutex();
     renderer->renderPassFetchLock = SDL_CreateMutex();
