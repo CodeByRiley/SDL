@@ -2469,6 +2469,10 @@ static D3D12DescriptorHeap *D3D12_INTERNAL_AcquireGPUDescriptorHeapFromPool(
     }
     SDL_UnlockMutex(pool->lock);
 
+    if (result == NULL) {
+        return NULL;
+    }
+
     D3D12_INTERNAL_TrackGPUDescriptorHeap(commandBuffer, result);
     return result;
 }
@@ -4649,6 +4653,10 @@ static void D3D12_INTERNAL_TrackUniformBuffer(
         uniformBuffer->buffer);
 }
 
+static void D3D12_INTERNAL_ReturnUniformBufferToPool(
+    D3D12Renderer *renderer,
+    D3D12UniformBuffer *uniformBuffer);
+
 static D3D12UniformBuffer *D3D12_INTERNAL_AcquireUniformBufferFromPool(
     D3D12CommandBuffer *commandBuffer)
 {
@@ -4674,6 +4682,7 @@ static D3D12UniformBuffer *D3D12_INTERNAL_AcquireUniformBufferFromPool(
             D3D12_BUFFER_TYPE_UNIFORM,
             NULL);
         if (!uniformBuffer->buffer) {
+            SDL_free(uniformBuffer);
             SDL_UnlockMutex(renderer->acquireUniformBufferLock);
             return NULL;
         }
@@ -4689,6 +4698,12 @@ static D3D12UniformBuffer *D3D12_INTERNAL_AcquireUniformBufferFromPool(
         0,
         NULL,
         (void **)&uniformBuffer->buffer->mapPointer);
+    if (FAILED(res)) {
+        // Nothing tracks the buffer yet. Losing it would keep a removed device alive.
+        SDL_LockMutex(renderer->acquireUniformBufferLock);
+        D3D12_INTERNAL_ReturnUniformBufferToPool(renderer, uniformBuffer);
+        SDL_UnlockMutex(renderer->acquireUniformBufferLock);
+    }
     CHECK_D3D12_ERROR_AND_RETURN("Failed to map buffer pool!", NULL);
 
     D3D12_INTERNAL_TrackUniformBuffer(commandBuffer, uniformBuffer);
@@ -4749,15 +4764,24 @@ static void D3D12_INTERNAL_PushUniformData(
             length,
             256);
 
+    // Allocation fails on a removed device. The error is set, and submission reports the removal.
+    if (uniformBuffer == NULL) {
+        return;
+    }
+
     // If there is no more room, acquire a new uniform buffer
     if (uniformBuffer->writeOffset + blockSize >= UNIFORM_BUFFER_SIZE) {
+        D3D12UniformBuffer *fullBuffer = uniformBuffer;
+        uniformBuffer = D3D12_INTERNAL_AcquireUniformBufferFromPool(commandBuffer);
+        if (uniformBuffer == NULL) {
+            return; // the full buffer stays current, mapped and owned by the command buffer
+        }
+
         ID3D12Resource_Unmap(
-            uniformBuffer->buffer->handle,
+            fullBuffer->buffer->handle,
             0,
             NULL);
-        uniformBuffer->buffer->mapPointer = NULL;
-
-        uniformBuffer = D3D12_INTERNAL_AcquireUniformBufferFromPool(commandBuffer);
+        fullBuffer->buffer->mapPointer = NULL;
 
         uniformBuffer->drawOffset = 0;
         uniformBuffer->writeOffset = 0;
@@ -5076,6 +5100,10 @@ static void D3D12_INTERNAL_SetGPUDescriptorHeaps(D3D12CommandBuffer *commandBuff
     commandBuffer->gpuDescriptorHeaps[0] = viewHeap;
     commandBuffer->gpuDescriptorHeaps[1] = samplerHeap;
 
+    if (viewHeap == NULL || samplerHeap == NULL) {
+        return; // removed device; D3D12_INTERNAL_WriteGPUDescriptors skips the tables
+    }
+
     heaps[0] = viewHeap->handle;
     heaps[1] = samplerHeap->handle;
 
@@ -5122,6 +5150,10 @@ static void D3D12_INTERNAL_WriteGPUDescriptors(
 
     // Space for the complete operation was reserved before any table was written.
     heap = commandBuffer->gpuDescriptorHeaps[heapType];
+    if (heap == NULL) {
+        gpuBaseDescriptor->ptr = 0;
+        return;
+    }
     SDL_assert(resourceHandleCount <= heap->maxDescriptors - heap->currentDescriptorIndex);
 
     gpuHeapCpuHandle.ptr = heap->descriptorHeapCPUStart.ptr + (heap->currentDescriptorIndex * heap->descriptorSize);
@@ -5257,7 +5289,7 @@ static void D3D12_INTERNAL_BindGraphicsResources(
 
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
         if (commandBuffer->needVertexUniformBufferBind[i]) {
-            if (graphicsPipeline->header.num_vertex_uniform_buffers > i) {
+            if (graphicsPipeline->header.num_vertex_uniform_buffers > i && commandBuffer->vertexUniformBuffers[i] != NULL) {
                 ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(
                     commandBuffer->graphicsCommandList,
                     graphicsPipeline->rootSignature->vertexUniformBufferRootIndex[i],
@@ -5348,7 +5380,7 @@ static void D3D12_INTERNAL_BindGraphicsResources(
 
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
         if (commandBuffer->needFragmentUniformBufferBind[i]) {
-            if (graphicsPipeline->header.num_fragment_uniform_buffers > i) {
+            if (graphicsPipeline->header.num_fragment_uniform_buffers > i && commandBuffer->fragmentUniformBuffers[i] != NULL) {
                 ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(
                     commandBuffer->graphicsCommandList,
                     graphicsPipeline->rootSignature->fragmentUniformBufferRootIndex[i],
@@ -5877,7 +5909,7 @@ static void D3D12_INTERNAL_BindComputeResources(
 
     for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
         if (commandBuffer->needComputeUniformBufferBind[i]) {
-            if (computePipeline->header.numUniformBuffers > i) {
+            if (computePipeline->header.numUniformBuffers > i && commandBuffer->computeUniformBuffers[i] != NULL) {
                 ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(
                     commandBuffer->graphicsCommandList,
                     computePipeline->rootSignature->uniformBufferRootIndex[i],
