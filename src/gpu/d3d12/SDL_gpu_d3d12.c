@@ -8286,9 +8286,19 @@ static void D3D12_INTERNAL_PresentPrepared(GPUPreparedSubmission *slot)
 static void D3D12_INTERNAL_AwaitPresentation(GPUPreparedSubmission *slot)
 {
     D3D12Renderer *renderer = D3D12_INTERNAL_SlotRenderer(slot);
+
+    // Every swapchain acquire comes through here, usually with nothing to wait for.
+    if (WaitForSingleObject(renderer->presentIdle, 0) == WAIT_OBJECT_0) {
+        return;
+    }
+
     for (;;) {
         DWORD wait = MsgWaitForMultipleObjectsEx(1, &renderer->presentIdle, INFINITE, QS_SENDMESSAGE, 0);
         if (wait == WAIT_OBJECT_0) {
+            // After a wait for sent messages only, polling an empty queue no longer counts as
+            // reading it: Windows reports the window as not responding after 5 seconds even
+            // though the application keeps calling PeekMessage. A wait for all input undoes that.
+            MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_ALLINPUT, 0);
             return;
         }
         if (wait != WAIT_OBJECT_0 + 1) {
