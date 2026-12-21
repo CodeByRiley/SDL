@@ -565,6 +565,9 @@ static void SDL_GPU_CheckGraphicsBindings(SDL_GPURenderPass *render_pass)
             SDL_assert_release(!"Missing fragment storage buffer binding!");
         }
     }
+    if (pipeline->uses_bindless_table && !rp->bindless_table_bound) {
+        SDL_assert_release(!"Missing bindless table binding!");
+    }
 }
 
 static void SDL_GPU_CheckComputeBindings(SDL_GPUComputePass *compute_pass)
@@ -904,6 +907,138 @@ bool SDL_CompleteGPUWork(SDL_GPUDevice *device, Uint64 ticket, SDL_GPUFence **fe
         *fence = issued;
     }
     return ok;
+}
+
+// Bindless tables (EmbersWake)
+
+Uint32 SDL_GetGPUBindlessTableMaxCapacity(SDL_GPUDevice *device)
+{
+    CHECK_DEVICE_MAGIC(device, 0);
+
+    return device->GetBindlessTableMaxCapacity(device->driverData);
+}
+
+SDL_GPUBindlessTable *SDL_CreateGPUBindlessTable(
+    SDL_GPUDevice *device,
+    Uint32 capacity,
+    SDL_GPUSampler *sampler)
+{
+    CHECK_DEVICE_MAGIC(device, NULL);
+
+    CHECK_PARAM(sampler == NULL) {
+        SDL_InvalidParamError("sampler");
+        return NULL;
+    }
+
+    Uint32 maxCapacity = device->GetBindlessTableMaxCapacity(device->driverData);
+    if (maxCapacity == 0) {
+        return NULL;
+    }
+    if (capacity == 0 || capacity > maxCapacity) {
+        SDL_SetError("Bindless table capacity %" SDL_PRIu32 " must be between 1 and %" SDL_PRIu32 " on this device", capacity, maxCapacity);
+        return NULL;
+    }
+
+    SDL_GPUBindlessTable *table = device->CreateBindlessTable(
+        device->driverData,
+        capacity,
+        sampler);
+    if (table) {
+        ((BindlessTableCommonHeader *)table)->device = device;
+    }
+    return table;
+}
+
+bool SDL_SetGPUBindlessTexture(
+    SDL_GPUDevice *device,
+    SDL_GPUBindlessTable *table,
+    Uint32 index,
+    SDL_GPUTexture *texture)
+{
+    CHECK_DEVICE_MAGIC(device, false);
+
+    CHECK_PARAM(table == NULL) {
+        return SDL_InvalidParamError("table");
+    }
+    CHECK_PARAM(texture == NULL) {
+        return SDL_InvalidParamError("texture");
+    }
+
+    BindlessTableCommonHeader *header = (BindlessTableCommonHeader *)table;
+    if (header->device != device) {
+        return SDL_SetError("Bindless table belongs to a different GPU device");
+    }
+    if (index >= header->capacity) {
+        return SDL_SetError("Bindless index %" SDL_PRIu32 " is out of range (capacity %" SDL_PRIu32 ")", index, header->capacity);
+    }
+
+    const SDL_GPUTextureCreateInfo *info = &((TextureCommonHeader *)texture)->info;
+    if (info->type != SDL_GPU_TEXTURETYPE_2D) {
+        return SDL_SetError("Bindless tables only accept 2D textures");
+    }
+    if (!(info->usage & SDL_GPU_TEXTUREUSAGE_SAMPLER)) {
+        return SDL_SetError("Bindless textures require SDL_GPU_TEXTUREUSAGE_SAMPLER");
+    }
+    if (info->sample_count != SDL_GPU_SAMPLECOUNT_1) {
+        return SDL_SetError("Multisample textures cannot be registered in a bindless table");
+    }
+
+    return device->SetBindlessTexture(
+        device->driverData,
+        table,
+        index,
+        texture);
+}
+
+void SDL_ReleaseGPUBindlessTable(
+    SDL_GPUDevice *device,
+    SDL_GPUBindlessTable *table)
+{
+    CHECK_DEVICE_MAGIC(device, );
+
+    CHECK_PARAM(table == NULL) {
+        return;
+    }
+    if (((BindlessTableCommonHeader *)table)->device != device) {
+        SDL_SetError("Bindless table belongs to a different GPU device");
+        return;
+    }
+
+    device->ReleaseBindlessTable(
+        device->driverData,
+        table);
+}
+
+void SDL_BindGPUBindlessTable(
+    SDL_GPURenderPass *render_pass,
+    SDL_GPUBindlessTable *table)
+{
+    if (render_pass && ((CommandBufferCommonHeader *)RENDERPASS_COMMAND_BUFFER)->sealed) {
+        SDL_SetError("Command buffer ownership was transferred");
+        return;
+    }
+    CHECK_PARAM(render_pass == NULL) {
+        SDL_InvalidParamError("render_pass");
+        return;
+    }
+    CHECK_PARAM(table == NULL) {
+        SDL_InvalidParamError("table");
+        return;
+    }
+    if (((BindlessTableCommonHeader *)table)->device != RENDERPASS_DEVICE) {
+        SDL_SetError("Bindless table belongs to a different GPU device");
+        return;
+    }
+
+    if (RENDERPASS_DEVICE->debug_mode) {
+        CHECK_RENDERPASS
+
+        ((RenderPass *)render_pass)->bindless_table_bound = true;
+    }
+
+    RENDERPASS_DEVICE->BindBindlessTable(
+        RENDERPASS_COMMAND_BUFFER,
+        table);
 }
 
 void SDL_DestroyGPUDevice(SDL_GPUDevice *device)
@@ -1392,6 +1527,16 @@ SDL_GPUShader *SDL_CreateGPUShader(
         }
     }
 
+    if (SDL_GetBooleanProperty(createinfo->props, SDL_PROP_GPU_SHADER_CREATE_BINDLESS_TEXTURE_TABLE_BOOLEAN, false)) {
+        if (createinfo->stage != SDL_GPU_SHADERSTAGE_FRAGMENT) {
+            SDL_SetError("Bindless texture tables are only supported in fragment shaders");
+            return NULL;
+        }
+        if (device->GetBindlessTableMaxCapacity(device->driverData) == 0) {
+            return NULL;
+        }
+    }
+
     return device->CreateShader(
         device->driverData,
         createinfo);
@@ -1857,6 +2002,7 @@ SDL_GPUCommandBuffer *SDL_AcquireGPUCommandBuffer(
         SDL_zeroa(commandBufferHeader->render_pass.fragment_sampler_bound);
         SDL_zeroa(commandBufferHeader->render_pass.fragment_storage_texture_bound);
         SDL_zeroa(commandBufferHeader->render_pass.fragment_storage_buffer_bound);
+        commandBufferHeader->render_pass.bindless_table_bound = false;
         SDL_zeroa(commandBufferHeader->compute_pass.sampler_bound);
         SDL_zeroa(commandBufferHeader->compute_pass.read_only_storage_texture_bound);
         SDL_zeroa(commandBufferHeader->compute_pass.read_only_storage_buffer_bound);
@@ -2731,6 +2877,7 @@ void SDL_EndGPURenderPass(
         SDL_zeroa(commandBufferCommonHeader->render_pass.fragment_sampler_bound);
         SDL_zeroa(commandBufferCommonHeader->render_pass.fragment_storage_texture_bound);
         SDL_zeroa(commandBufferCommonHeader->render_pass.fragment_storage_buffer_bound);
+        commandBufferCommonHeader->render_pass.bindless_table_bound = false;
     }
 }
 

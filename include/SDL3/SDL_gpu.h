@@ -598,6 +598,16 @@ typedef struct SDL_GPUCopyPass SDL_GPUCopyPass;
 typedef struct SDL_GPUFence SDL_GPUFence;
 
 /**
+ * An opaque handle representing an EmbersWake bindless sampled-texture table.
+ *
+ * \sa SDL_CreateGPUBindlessTable
+ * \sa SDL_SetGPUBindlessTexture
+ * \sa SDL_BindGPUBindlessTable
+ * \sa SDL_ReleaseGPUBindlessTable
+ */
+typedef struct SDL_GPUBindlessTable SDL_GPUBindlessTable;
+
+/**
  * Specifies the primitive topology of a graphics pipeline.
  *
  * If you are using POINTLIST you must include a point size output in the
@@ -2764,6 +2774,9 @@ extern SDL_DECLSPEC SDL_GPUSampler * SDLCALL SDL_CreateGPUSampler(
  *
  * - `SDL_PROP_GPU_SHADER_CREATE_NAME_STRING`: a name that can be displayed in
  *   debugging tools.
+ * - `SDL_PROP_GPU_SHADER_CREATE_BINDLESS_TEXTURE_TABLE_BOOLEAN`: EmbersWake
+ *   extension. True if a fragment shader reads an SDL_GPUBindlessTable. Only
+ *   valid on devices where SDL_GetGPUBindlessTableMaxCapacity() is nonzero.
  *
  * \param device a GPU Context.
  * \param createinfo a struct describing the state of the shader to create.
@@ -2780,6 +2793,7 @@ extern SDL_DECLSPEC SDL_GPUShader * SDLCALL SDL_CreateGPUShader(
     const SDL_GPUShaderCreateInfo *createinfo);
 
 #define SDL_PROP_GPU_SHADER_CREATE_NAME_STRING "SDL.gpu.shader.create.name"
+#define SDL_PROP_GPU_SHADER_CREATE_BINDLESS_TEXTURE_TABLE_BOOLEAN "SDL.gpu.shader.create.bindless_texture_table"
 
 /**
  * Creates a texture object to be used in graphics or compute workflows.
@@ -4388,6 +4402,70 @@ extern SDL_DECLSPEC bool SDLCALL SDL_CompleteGPUWork(SDL_GPUDevice *device, Uint
  * receives SDL_GPU_WORK_* flags. Whenever SDL_GPU_WORK_SUBMITTED is set, a
  * requested fence is transferred even if presentation failed. */
 extern SDL_DECLSPEC bool SDLCALL SDL_CompleteGPUWorkWithStatus(SDL_GPUDevice *device, Uint64 ticket, SDL_GPUFence **fence, Uint32 *status);
+
+/*
+ * EmbersWake bindless sampled-texture tables.
+ *
+ * A table is a persistent, device-owned GPU descriptor array of sampled 2D
+ * textures plus one sampler. Fragment shaders created with
+ * SDL_PROP_GPU_SHADER_CREATE_BINDLESS_TEXTURE_TABLE_BOOLEAN index it directly,
+ * so draws select textures by index without per-draw sampler binding.
+ *
+ * Shader ABI (Vulkan/SPIR-V): descriptor set 4. Binding 0 is the table's
+ * sampler, binding 1 a runtime-sized array of sampled 2D images. In HLSL:
+ *
+ *     SamplerState BindlessSampler    : register(s0, space4);
+ *     Texture2D    BindlessTextures[] : register(t1, space4);
+ *     ... BindlessTextures[NonUniformResourceIndex(i)].Sample(BindlessSampler, uv)
+ *
+ * Only the Vulkan backend implements tables. Elsewhere, and on Vulkan devices
+ * without descriptor indexing, SDL_GetGPUBindlessTableMaxCapacity() is 0.
+ *
+ * Lifetime and synchronization (restricted model):
+ *
+ * - Each slot can be written once. Writing a different texture to an
+ *   occupied slot fails (writing the same texture again succeeds and changes
+ *   nothing), so a descriptor that submitted work may read is never
+ *   rewritten. To retire textures, release the table and create a new one.
+ * - Registration may happen while command buffers that bound the table are
+ *   being recorded or are executing. Shaders must only index slots that were
+ *   registered before the command buffer that reads them was submitted.
+ * - The table keeps every registered texture's storage and its sampler alive.
+ *   Releasing a texture or the sampler while registered is safe; it is
+ *   destroyed after the table. Releasing the table is deferred until every
+ *   command buffer that bound it has completed.
+ * - A registered texture is pinned to its current storage: writes that request
+ *   cycling write in place, and memory defragmentation skips it. The texture
+ *   must have SDL_GPU_TEXTUREUSAGE_SAMPLER, type SDL_GPU_TEXTURETYPE_2D and one
+ *   sample. It must not be sampled through the table while it is an
+ *   attachment of the current render pass.
+ * - Calls on one table are internally serialized and may come from any
+ *   thread. Registration never waits for the GPU.
+ */
+
+/** Returns the largest capacity SDL_CreateGPUBindlessTable() accepts, or 0
+ * (with an error set) when the device cannot create bindless tables. */
+extern SDL_DECLSPEC Uint32 SDLCALL SDL_GetGPUBindlessTableMaxCapacity(SDL_GPUDevice *device);
+
+/** Create a table with `capacity` empty texture slots that samples through
+ * `sampler`. The table holds its own reference to the sampler. Returns NULL
+ * on failure; call SDL_GetError() for more information. */
+extern SDL_DECLSPEC SDL_GPUBindlessTable * SDLCALL SDL_CreateGPUBindlessTable(SDL_GPUDevice *device, Uint32 capacity, SDL_GPUSampler *sampler);
+
+/** Write `texture` into the empty slot `index`. Fails without side effects if
+ * the slot holds another texture, is out of range, or the texture is
+ * unsuitable. */
+extern SDL_DECLSPEC bool SDLCALL SDL_SetGPUBindlessTexture(SDL_GPUDevice *device, SDL_GPUBindlessTable *table, Uint32 index, SDL_GPUTexture *texture);
+
+/** Release the caller's handle. Native resources and texture references are
+ * freed once no submitted command buffer uses the table. */
+extern SDL_DECLSPEC void SDLCALL SDL_ReleaseGPUBindlessTable(SDL_GPUDevice *device, SDL_GPUBindlessTable *table);
+
+/** Bind a table for later draws in this render pass. It persists across
+ * pipeline changes until the pass ends or another table is bound. Pipelines
+ * whose fragment shader reads a table require a bound table at draw time
+ * (asserted in debug mode; undefined otherwise). */
+extern SDL_DECLSPEC void SDLCALL SDL_BindGPUBindlessTable(SDL_GPURenderPass *render_pass, SDL_GPUBindlessTable *table);
 
 /**
  * Submits a command buffer so its commands can be processed on the GPU.

@@ -61,6 +61,10 @@ typedef struct VulkanExtensions
     Uint8 MSFT_layered_driver;
     // Only required for decoding HDR ASTC textures
     Uint8 EXT_texture_compression_astc_hdr;
+    // Only required for bindless tables (core since 1.2). Both are enabled only
+    // when the device has every descriptor indexing feature the tables use.
+    Uint8 KHR_maintenance3;
+    Uint8 EXT_descriptor_indexing;
 } VulkanExtensions;
 
 // Defines
@@ -70,6 +74,9 @@ typedef struct VulkanExtensions
 #define LARGE_ALLOCATION_INCREMENT    67108864 // 64  MiB
 #define MAX_UBO_SECTION_SIZE          4096     // 4   KiB
 #define DESCRIPTOR_POOL_SIZE          128
+// Upper bound for one bindless table. The table layout declares this many
+// slots (or the device limit); each table allocates only its own capacity.
+#define SDL_GPU_VULKAN_BINDLESS_CAPACITY_LIMIT 1048576
 #define WINDOW_PROPERTY_DATA          "SDL.internal.gpu.vulkan.data"
 
 #define IDENTITY_SWIZZLE               \
@@ -573,6 +580,7 @@ typedef struct VulkanShader
     Uint32 numStorageTextures;
     Uint32 numStorageBuffers;
     Uint32 numUniformBuffers;
+    bool usesBindlessTable; // fragment shaders only, set 4
     SDL_AtomicInt referenceCount;
 } VulkanShader;
 
@@ -616,6 +624,9 @@ struct VulkanTexture
 
     bool markedForDestroy; // so that defrag doesn't double-free
     SDL_AtomicInt referenceCount;
+    // Bindless slots holding this texture. Their descriptors name this image,
+    // so it must not be cycled or relocated by defrag while nonzero.
+    SDL_AtomicInt bindlessReferences;
 };
 
 struct VulkanTextureContainer
@@ -798,6 +809,8 @@ typedef struct GraphicsPipelineResourceLayoutHashTableKey
     Uint32 fragmentStorageTextureCount;
     Uint32 fragmentStorageBufferCount;
     Uint32 fragmentUniformBufferCount;
+
+    Uint32 fragmentBindlessTable;
 } GraphicsPipelineResourceLayoutHashTableKey;
 
 typedef struct VulkanGraphicsPipelineResourceLayout
@@ -810,8 +823,10 @@ typedef struct VulkanGraphicsPipelineResourceLayout
      * 1: vertex uniform buffers
      * 2: fragment resources
      * 3: fragment uniform buffers
+     * 4: bindless table (renderer->bindlessTableLayout), only if usesBindlessTable
      */
     DescriptorSetLayout *descriptorSetLayouts[4];
+    bool usesBindlessTable;
 
     Uint32 vertexSamplerCount;
     Uint32 vertexStorageTextureCount;
@@ -878,6 +893,23 @@ typedef struct VulkanComputePipeline
     VulkanComputePipelineResourceLayout *resourceLayout;
     SDL_AtomicInt referenceCount;
 } VulkanComputePipeline;
+
+typedef struct VulkanBindlessTable
+{
+    BindlessTableCommonHeader header;
+
+    // A dedicated update-after-bind pool holding the table's only set.
+    VkDescriptorPool descriptorPool;
+    VkDescriptorSet descriptorSet;
+    VulkanSampler *sampler; // holds a sampler reference
+
+    // One entry per slot, NULL while empty. Each entry holds a texture reference.
+    VulkanTexture **textures;
+    SDL_Mutex *lock;
+
+    SDL_AtomicInt referenceCount; // command buffers that bound the table
+    bool markedForDestroy;
+} VulkanBindlessTable;
 
 typedef struct RenderPassColorTargetDescription
 {
@@ -1001,6 +1033,9 @@ typedef struct VulkanCommandBuffer
     VkDescriptorSet computeReadWriteDescriptorSet;
     VkDescriptorSet computeUniformDescriptorSet;
 
+    VulkanBindlessTable *currentBindlessTable;
+    bool needBindlessTableBind;
+
     VkBuffer vertexBuffers[MAX_VERTEX_BUFFERS];
     VkDeviceSize vertexBufferOffsets[MAX_VERTEX_BUFFERS];
     Uint32 vertexBufferCount;
@@ -1077,6 +1112,10 @@ typedef struct VulkanCommandBuffer
     Sint32 usedUniformBufferCount;
     Sint32 usedUniformBufferCapacity;
 
+    VulkanBindlessTable **usedBindlessTables;
+    Sint32 usedBindlessTableCount;
+    Sint32 usedBindlessTableCapacity;
+
     VulkanFenceHandle *inFlightFence;
     bool autoReleaseFence;
 
@@ -1139,6 +1178,11 @@ struct VulkanRenderer
     bool supportsPortabilityEnumeration;
     bool supportsFillModeNonSolid;
     bool supportsMultiDrawIndirect;
+
+    bool supportsBindlessTables;
+    const char *bindlessTableUnsupportedReason;
+    Uint32 bindlessTableMaxCapacity;
+    VkDescriptorSetLayout bindlessTableLayout;
 
     VulkanMemoryAllocator *memoryAllocator;
     VkPhysicalDeviceMemoryProperties memoryProperties;
@@ -1205,6 +1249,10 @@ struct VulkanRenderer
     VulkanFramebuffer **framebuffersToDestroy;
     Uint32 framebuffersToDestroyCount;
     Uint32 framebuffersToDestroyCapacity;
+
+    VulkanBindlessTable **bindlessTablesToDestroy;
+    Uint32 bindlessTablesToDestroyCount;
+    Uint32 bindlessTablesToDestroyCapacity;
 
     SDL_Mutex *allocatorLock;
     SDL_Mutex *disposeLock;
@@ -2511,6 +2559,19 @@ static void VULKAN_INTERNAL_TrackComputePipeline(
         computePipeline->referenceCount);
 }
 
+static void VULKAN_INTERNAL_TrackBindlessTable(
+    VulkanCommandBuffer *commandBuffer,
+    VulkanBindlessTable *table)
+{
+    TRACK_RESOURCE(
+        table,
+        VulkanBindlessTable *,
+        usedBindlessTables,
+        usedBindlessTableCount,
+        usedBindlessTableCapacity,
+        table->referenceCount);
+}
+
 static void VULKAN_INTERNAL_TrackFramebuffer(
     VulkanCommandBuffer *commandBuffer,
     VulkanFramebuffer *framebuffer)
@@ -3215,6 +3276,7 @@ static void VULKAN_INTERNAL_DestroyCommandPool(
         SDL_free(commandBuffer->usedComputePipelines);
         SDL_free(commandBuffer->usedFramebuffers);
         SDL_free(commandBuffer->usedUniformBuffers);
+        SDL_free(commandBuffer->usedBindlessTables);
 
         SDL_free(commandBuffer);
     }
@@ -3300,6 +3362,31 @@ static void VULKAN_INTERNAL_DestroySampler(
         NULL);
 
     SDL_free(vulkanSampler);
+}
+
+// Only called once no command buffer references the table.
+static void VULKAN_INTERNAL_DestroyBindlessTable(
+    VulkanRenderer *renderer,
+    VulkanBindlessTable *table)
+{
+    // Destroying the pool frees its descriptor set.
+    renderer->vkDestroyDescriptorPool(
+        renderer->logicalDevice,
+        table->descriptorPool,
+        NULL);
+
+    for (Uint32 i = 0; i < table->header.capacity; i += 1) {
+        VulkanTexture *texture = table->textures[i];
+        if (texture != NULL) {
+            (void)SDL_AtomicDecRef(&texture->bindlessReferences);
+            (void)SDL_AtomicDecRef(&texture->referenceCount);
+        }
+    }
+    (void)SDL_AtomicDecRef(&table->sampler->referenceCount);
+
+    SDL_DestroyMutex(table->lock);
+    SDL_free(table->textures);
+    SDL_free(table);
 }
 
 static void VULKAN_INTERNAL_DestroySwapchainImage(
@@ -3436,6 +3523,7 @@ static Uint32 SDLCALL VULKAN_INTERNAL_GraphicsPipelineResourceLayoutHashFunction
     result = result * hashFactor + hashTableKey->fragmentStorageBufferCount;
     result = result * hashFactor + hashTableKey->fragmentStorageTextureCount;
     result = result * hashFactor + hashTableKey->fragmentUniformBufferCount;
+    result = result * hashFactor + hashTableKey->fragmentBindlessTable;
     return result;
 }
 static bool SDLCALL VULKAN_INTERNAL_GraphicsPipelineResourceLayoutHashKeyMatch(void *userdata, const void *aKey, const void *bKey)
@@ -4003,6 +4091,7 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
     key.fragmentStorageTextureCount = fragmentShader->numStorageTextures;
     key.fragmentStorageBufferCount = fragmentShader->numStorageBuffers;
     key.fragmentUniformBufferCount = fragmentShader->numUniformBuffers;
+    key.fragmentBindlessTable = fragmentShader->usesBindlessTable ? 1 : 0;
 
     SDL_LockMutex(renderer->graphicsPipelineLayoutFetchLock);
 
@@ -4015,7 +4104,7 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
     }
 
     VkPipelineLayoutCreateInfo pipelineLayoutCreateInfo;
-    VkDescriptorSetLayout descriptorSetLayouts[4];
+    VkDescriptorSetLayout descriptorSetLayouts[5];
     VkResult vulkanResult;
 
     pipelineResourceLayout = SDL_calloc(1, sizeof(VulkanGraphicsPipelineResourceLayout));
@@ -4065,6 +4154,12 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
     descriptorSetLayouts[2] = pipelineResourceLayout->descriptorSetLayouts[2]->descriptorSetLayout;
     descriptorSetLayouts[3] = pipelineResourceLayout->descriptorSetLayouts[3]->descriptorSetLayout;
 
+    // All table-reading pipelines share one set 4 layout, so a table binds to any of them.
+    pipelineResourceLayout->usesBindlessTable = fragmentShader->usesBindlessTable;
+    if (pipelineResourceLayout->usesBindlessTable) {
+        descriptorSetLayouts[4] = renderer->bindlessTableLayout;
+    }
+
     pipelineResourceLayout->vertexSamplerCount = vertexShader->numSamplers;
     pipelineResourceLayout->vertexStorageTextureCount = vertexShader->numStorageTextures;
     pipelineResourceLayout->vertexStorageBufferCount = vertexShader->numStorageBuffers;
@@ -4080,7 +4175,7 @@ static VulkanGraphicsPipelineResourceLayout *VULKAN_INTERNAL_FetchGraphicsPipeli
     pipelineLayoutCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pipelineLayoutCreateInfo.pNext = NULL;
     pipelineLayoutCreateInfo.flags = 0;
-    pipelineLayoutCreateInfo.setLayoutCount = 4;
+    pipelineLayoutCreateInfo.setLayoutCount = pipelineResourceLayout->usesBindlessTable ? 5 : 4;
     pipelineLayoutCreateInfo.pSetLayouts = descriptorSetLayouts;
     pipelineLayoutCreateInfo.pushConstantRangeCount = 0;
     pipelineLayoutCreateInfo.pPushConstantRanges = NULL;
@@ -5010,6 +5105,12 @@ static void VULKAN_DestroyDevice(
 
     VULKAN_Wait(device->driverData);
 
+    // Every command buffer has retired. Released tables must not outlive the device.
+    for (Uint32 i = 0; i < renderer->bindlessTablesToDestroyCount; i += 1) {
+        VULKAN_INTERNAL_DestroyBindlessTable(renderer, renderer->bindlessTablesToDestroy[i]);
+    }
+    renderer->bindlessTablesToDestroyCount = 0;
+
     SDL_free(renderer->submittedCommandBuffers);
 
     for (Uint32 i = 0; i < renderer->uniformBufferPoolCount; i += 1) {
@@ -5046,6 +5147,13 @@ static void VULKAN_DestroyDevice(
     SDL_DestroyHashTable(renderer->computePipelineResourceLayoutHashTable);
     SDL_DestroyHashTable(renderer->descriptorSetLayoutHashTable);
 
+    if (renderer->bindlessTableLayout != VK_NULL_HANDLE) {
+        renderer->vkDestroyDescriptorSetLayout(
+            renderer->logicalDevice,
+            renderer->bindlessTableLayout,
+            NULL);
+    }
+
     for (Uint32 i = 0; i < VK_MAX_MEMORY_TYPES; i += 1) {
         allocator = &renderer->memoryAllocator->subAllocators[i];
 
@@ -5076,6 +5184,7 @@ static void VULKAN_DestroyDevice(
     SDL_free(renderer->shadersToDestroy);
     SDL_free(renderer->samplersToDestroy);
     SDL_free(renderer->framebuffersToDestroy);
+    SDL_free(renderer->bindlessTablesToDestroy);
     SDL_free(renderer->allocationsToDefrag);
 
     SDL_DestroyMutex(renderer->allocatorLock);
@@ -5205,7 +5314,8 @@ static void VULKAN_INTERNAL_BindGraphicsDescriptorSets(
         !commandBuffer->needNewVertexUniformOffsets &&
         !commandBuffer->needNewFragmentResourceDescriptorSet &&
         !commandBuffer->needNewFragmentUniformDescriptorSet &&
-        !commandBuffer->needNewFragmentUniformOffsets
+        !commandBuffer->needNewFragmentUniformOffsets &&
+        !commandBuffer->needBindlessTableBind
     ) {
         return;
     }
@@ -5468,24 +5578,33 @@ static void VULKAN_INTERNAL_BindGraphicsDescriptorSets(
         0,
         NULL);
 
-    VkDescriptorSet sets[4];
+    VkDescriptorSet sets[5];
+    Uint32 setCount = 4;
     sets[0] = commandBuffer->vertexResourceDescriptorSet;
     sets[1] = commandBuffer->vertexUniformDescriptorSet;
     sets[2] = commandBuffer->fragmentResourceDescriptorSet;
     sets[3] = commandBuffer->fragmentUniformDescriptorSet;
+
+    // Rebinding sets 0-3 with another pipeline layout disturbs set 4, so the
+    // table is always bound together with them.
+    if (resourceLayout->usesBindlessTable && commandBuffer->currentBindlessTable != NULL) {
+        sets[4] = commandBuffer->currentBindlessTable->descriptorSet;
+        setCount = 5;
+    }
 
     renderer->vkCmdBindDescriptorSets(
         commandBuffer->commandBuffer,
         VK_PIPELINE_BIND_POINT_GRAPHICS,
         resourceLayout->pipelineLayout,
         0,
-        4,
+        setCount,
         sets,
         dynamicOffsetCount,
         dynamicOffsets);
 
     commandBuffer->needNewVertexUniformOffsets = false;
     commandBuffer->needNewFragmentUniformOffsets = false;
+    commandBuffer->needBindlessTableBind = false;
 }
 
 static void VULKAN_DrawIndexedPrimitives(
@@ -6115,10 +6234,13 @@ static VulkanTextureSubresource *VULKAN_INTERNAL_PrepareTextureSubresourceForWri
         layer,
         level);
 
+    // A bindless descriptor names the active texture's image, so a registered
+    // texture is written in place, as if cycle were false.
     if (
         cycle &&
         textureContainer->canBeCycled &&
-        SDL_GetAtomicInt(&textureContainer->activeTexture->referenceCount) > 0) {
+        SDL_GetAtomicInt(&textureContainer->activeTexture->referenceCount) > 0 &&
+        SDL_GetAtomicInt(&textureContainer->activeTexture->bindlessReferences) == 0) {
         VULKAN_INTERNAL_CycleActiveTexture(
             renderer,
             commandBuffer,
@@ -6685,6 +6807,7 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
     graphicsPipeline->header.num_fragment_storage_buffers = graphicsPipeline->resourceLayout->fragmentStorageBufferCount;
     graphicsPipeline->header.num_fragment_storage_textures = graphicsPipeline->resourceLayout->fragmentStorageTextureCount;
     graphicsPipeline->header.num_fragment_uniform_buffers = graphicsPipeline->resourceLayout->fragmentUniformBufferCount;
+    graphicsPipeline->header.uses_bindless_table = graphicsPipeline->resourceLayout->usesBindlessTable;
 
     return (SDL_GPUGraphicsPipeline *)graphicsPipeline;
 }
@@ -6912,6 +7035,8 @@ static SDL_GPUShader *VULKAN_CreateShader(
     vulkanShader->numStorageTextures = createinfo->num_storage_textures;
     vulkanShader->numStorageBuffers = createinfo->num_storage_buffers;
     vulkanShader->numUniformBuffers = createinfo->num_uniform_buffers;
+    // SDL_CreateGPUShader rejects this for vertex shaders and unsupported devices.
+    vulkanShader->usesBindlessTable = SDL_GetBooleanProperty(createinfo->props, SDL_PROP_GPU_SHADER_CREATE_BINDLESS_TEXTURE_TABLE_BOOLEAN, false);
 
     SDL_SetAtomicInt(&vulkanShader->referenceCount, 0);
 
@@ -7125,6 +7250,240 @@ static void VULKAN_ReleaseSampler(
     renderer->samplersToDestroyCount += 1;
 
     SDL_UnlockMutex(renderer->disposeLock);
+}
+
+// Bindless tables
+
+static Uint32 VULKAN_GetBindlessTableMaxCapacity(
+    SDL_GPURenderer *driverData)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+
+    if (!renderer->supportsBindlessTables) {
+        SDL_SetError("Bindless texture tables are unavailable on this Vulkan device: %s", renderer->bindlessTableUnsupportedReason);
+        return 0;
+    }
+    return renderer->bindlessTableMaxCapacity;
+}
+
+static SDL_GPUBindlessTable *VULKAN_CreateBindlessTable(
+    SDL_GPURenderer *driverData,
+    Uint32 capacity,
+    SDL_GPUSampler *sampler)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VulkanSampler *vulkanSampler = (VulkanSampler *)sampler;
+    VkDescriptorPoolSize poolSizes[2];
+    VkDescriptorPoolCreateInfo poolCreateInfo;
+    VkDescriptorSetVariableDescriptorCountAllocateInfo variableCountInfo;
+    VkDescriptorSetAllocateInfo allocateInfo;
+    VkDescriptorImageInfo samplerInfo;
+    VkWriteDescriptorSet writeDescriptorSet;
+    VkResult vulkanResult;
+
+    VulkanBindlessTable *table = SDL_calloc(1, sizeof(VulkanBindlessTable));
+    if (table == NULL) {
+        return NULL;
+    }
+    table->textures = SDL_calloc(capacity, sizeof(VulkanTexture *));
+    table->lock = SDL_CreateMutex();
+    if (table->textures == NULL || table->lock == NULL) {
+        SDL_DestroyMutex(table->lock);
+        SDL_free(table->textures);
+        SDL_free(table);
+        return NULL;
+    }
+
+    poolSizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLER;
+    poolSizes[0].descriptorCount = 1;
+    poolSizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    poolSizes[1].descriptorCount = capacity;
+
+    poolCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolCreateInfo.pNext = NULL;
+    poolCreateInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+    poolCreateInfo.maxSets = 1;
+    poolCreateInfo.poolSizeCount = SDL_arraysize(poolSizes);
+    poolCreateInfo.pPoolSizes = poolSizes;
+
+    vulkanResult = renderer->vkCreateDescriptorPool(
+        renderer->logicalDevice,
+        &poolCreateInfo,
+        NULL,
+        &table->descriptorPool);
+    if (vulkanResult != VK_SUCCESS) {
+        SDL_DestroyMutex(table->lock);
+        SDL_free(table->textures);
+        SDL_free(table);
+        CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateDescriptorPool, NULL);
+    }
+
+    // The layout's array is sized for the device maximum; this set uses capacity.
+    variableCountInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO;
+    variableCountInfo.pNext = NULL;
+    variableCountInfo.descriptorSetCount = 1;
+    variableCountInfo.pDescriptorCounts = &capacity;
+
+    allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocateInfo.pNext = &variableCountInfo;
+    allocateInfo.descriptorPool = table->descriptorPool;
+    allocateInfo.descriptorSetCount = 1;
+    allocateInfo.pSetLayouts = &renderer->bindlessTableLayout;
+
+    vulkanResult = renderer->vkAllocateDescriptorSets(
+        renderer->logicalDevice,
+        &allocateInfo,
+        &table->descriptorSet);
+    if (vulkanResult != VK_SUCCESS) {
+        renderer->vkDestroyDescriptorPool(renderer->logicalDevice, table->descriptorPool, NULL);
+        SDL_DestroyMutex(table->lock);
+        SDL_free(table->textures);
+        SDL_free(table);
+        CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkAllocateDescriptorSets, NULL);
+    }
+
+    samplerInfo.sampler = vulkanSampler->sampler;
+    samplerInfo.imageView = VK_NULL_HANDLE;
+    samplerInfo.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    writeDescriptorSet.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writeDescriptorSet.pNext = NULL;
+    writeDescriptorSet.dstSet = table->descriptorSet;
+    writeDescriptorSet.dstBinding = 0;
+    writeDescriptorSet.dstArrayElement = 0;
+    writeDescriptorSet.descriptorCount = 1;
+    writeDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    writeDescriptorSet.pImageInfo = &samplerInfo;
+    writeDescriptorSet.pBufferInfo = NULL;
+    writeDescriptorSet.pTexelBufferView = NULL;
+
+    renderer->vkUpdateDescriptorSets(
+        renderer->logicalDevice,
+        1,
+        &writeDescriptorSet,
+        0,
+        NULL);
+
+    SDL_AtomicIncRef(&vulkanSampler->referenceCount);
+    table->sampler = vulkanSampler;
+    table->header.capacity = capacity;
+    SDL_SetAtomicInt(&table->referenceCount, 0);
+
+    return (SDL_GPUBindlessTable *)table;
+}
+
+static bool VULKAN_SetBindlessTexture(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBindlessTable *table,
+    Uint32 index,
+    SDL_GPUTexture *texture)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VulkanBindlessTable *vulkanTable = (VulkanBindlessTable *)table;
+    VulkanTextureContainer *container = (VulkanTextureContainer *)texture;
+    VkDescriptorImageInfo imageInfo;
+    VkWriteDescriptorSet writeDescriptorSet;
+
+    SDL_LockMutex(vulkanTable->lock);
+
+    if (vulkanTable->markedForDestroy) {
+        SDL_UnlockMutex(vulkanTable->lock);
+        return SDL_SetError("Bindless table has been released");
+    }
+
+    // Defragmentation re-points containers under allocatorLock and skips
+    // textures with bindless references, so read and pin the texture under it.
+    SDL_LockMutex(renderer->allocatorLock);
+    VulkanTexture *vulkanTexture = container->activeTexture;
+    VulkanTexture *occupant = vulkanTable->textures[index];
+    if (occupant == NULL) {
+        SDL_AtomicIncRef(&vulkanTexture->bindlessReferences);
+        SDL_AtomicIncRef(&vulkanTexture->referenceCount);
+    }
+    SDL_UnlockMutex(renderer->allocatorLock);
+
+    if (occupant != NULL) {
+        SDL_UnlockMutex(vulkanTable->lock);
+        if (occupant == vulkanTexture) {
+            return true;
+        }
+        return SDL_SetError("Bindless slot %" SDL_PRIu32 " already holds a texture; slots cannot be rewritten while the table exists", index);
+    }
+
+    imageInfo.sampler = VK_NULL_HANDLE;
+    imageInfo.imageView = vulkanTexture->fullView;
+    imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    writeDescriptorSet.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writeDescriptorSet.pNext = NULL;
+    writeDescriptorSet.dstSet = vulkanTable->descriptorSet;
+    writeDescriptorSet.dstBinding = 1;
+    writeDescriptorSet.dstArrayElement = index;
+    writeDescriptorSet.descriptorCount = 1;
+    writeDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writeDescriptorSet.pImageInfo = &imageInfo;
+    writeDescriptorSet.pBufferInfo = NULL;
+    writeDescriptorSet.pTexelBufferView = NULL;
+
+    // Update-unused-while-pending makes writing an empty slot legal while
+    // command buffers that bound this set are recording or executing.
+    renderer->vkUpdateDescriptorSets(
+        renderer->logicalDevice,
+        1,
+        &writeDescriptorSet,
+        0,
+        NULL);
+
+    vulkanTable->textures[index] = vulkanTexture;
+
+    SDL_UnlockMutex(vulkanTable->lock);
+    return true;
+}
+
+static void VULKAN_ReleaseBindlessTable(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBindlessTable *table)
+{
+    VulkanRenderer *renderer = (VulkanRenderer *)driverData;
+    VulkanBindlessTable *vulkanTable = (VulkanBindlessTable *)table;
+
+    SDL_LockMutex(vulkanTable->lock);
+    bool alreadyReleased = vulkanTable->markedForDestroy;
+    vulkanTable->markedForDestroy = true;
+    SDL_UnlockMutex(vulkanTable->lock);
+
+    if (alreadyReleased) {
+        return;
+    }
+
+    SDL_LockMutex(renderer->disposeLock);
+
+    EXPAND_ARRAY_IF_NEEDED(
+        renderer->bindlessTablesToDestroy,
+        VulkanBindlessTable *,
+        renderer->bindlessTablesToDestroyCount + 1,
+        renderer->bindlessTablesToDestroyCapacity,
+        renderer->bindlessTablesToDestroyCapacity * 2);
+
+    renderer->bindlessTablesToDestroy[renderer->bindlessTablesToDestroyCount] = vulkanTable;
+    renderer->bindlessTablesToDestroyCount += 1;
+
+    SDL_UnlockMutex(renderer->disposeLock);
+}
+
+static void VULKAN_BindBindlessTable(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUBindlessTable *table)
+{
+    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+    VulkanBindlessTable *vulkanTable = (VulkanBindlessTable *)table;
+
+    // The command buffer's reference defers table destruction, and with it the
+    // release of every texture the table holds, until this buffer retires.
+    VULKAN_INTERNAL_TrackBindlessTable(vulkanCommandBuffer, vulkanTable);
+
+    vulkanCommandBuffer->currentBindlessTable = vulkanTable;
+    vulkanCommandBuffer->needBindlessTableBind = true;
 }
 
 static void VULKAN_INTERNAL_ReleaseBuffer(
@@ -8272,6 +8631,9 @@ static void VULKAN_EndRenderPass(
     vulkanCommandBuffer->vertexUniformDescriptorSet = VK_NULL_HANDLE;
     vulkanCommandBuffer->fragmentResourceDescriptorSet = VK_NULL_HANDLE;
     vulkanCommandBuffer->fragmentUniformDescriptorSet = VK_NULL_HANDLE;
+
+    vulkanCommandBuffer->currentBindlessTable = NULL;
+    vulkanCommandBuffer->needBindlessTableBind = false;
 
     // Reset bind state
     SDL_zeroa(vulkanCommandBuffer->colorAttachmentSubresources);
@@ -9541,6 +9903,9 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
     commandBuffer->computeReadWriteDescriptorSet = VK_NULL_HANDLE;
     commandBuffer->computeUniformDescriptorSet = VK_NULL_HANDLE;
 
+    commandBuffer->currentBindlessTable = NULL;
+    commandBuffer->needBindlessTableBind = false;
+
     // Resource tracking
 
     commandBuffer->usedBufferCapacity = 4;
@@ -9587,6 +9952,11 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
     commandBuffer->usedUniformBufferCount = 0;
     commandBuffer->usedUniformBuffers = SDL_malloc(
         commandBuffer->usedUniformBufferCapacity * sizeof(VulkanUniformBuffer *));
+
+    commandBuffer->usedBindlessTableCapacity = 4;
+    commandBuffer->usedBindlessTableCount = 0;
+    commandBuffer->usedBindlessTables = SDL_malloc(
+        commandBuffer->usedBindlessTableCapacity * sizeof(VulkanBindlessTable *));
 
     commandBuffer->swapchainRequested = false;
 
@@ -9749,6 +10119,9 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
     commandBuffer->computeReadOnlyDescriptorSet = VK_NULL_HANDLE;
     commandBuffer->computeReadWriteDescriptorSet = VK_NULL_HANDLE;
     commandBuffer->computeUniformDescriptorSet = VK_NULL_HANDLE;
+
+    commandBuffer->currentBindlessTable = NULL;
+    commandBuffer->needBindlessTableBind = false;
 
     SDL_zeroa(commandBuffer->vertexBuffers);
     SDL_zeroa(commandBuffer->vertexBufferOffsets);
@@ -10525,6 +10898,18 @@ static void VULKAN_INTERNAL_PerformPendingDestroys(
 {
     SDL_LockMutex(renderer->disposeLock);
 
+    // Tables go first: they hold texture and sampler references.
+    for (Sint32 i = renderer->bindlessTablesToDestroyCount - 1; i >= 0; i -= 1) {
+        if (SDL_GetAtomicInt(&renderer->bindlessTablesToDestroy[i]->referenceCount) == 0) {
+            VULKAN_INTERNAL_DestroyBindlessTable(
+                renderer,
+                renderer->bindlessTablesToDestroy[i]);
+
+            renderer->bindlessTablesToDestroy[i] = renderer->bindlessTablesToDestroy[renderer->bindlessTablesToDestroyCount - 1];
+            renderer->bindlessTablesToDestroyCount -= 1;
+        }
+    }
+
     for (Sint32 i = renderer->texturesToDestroyCount - 1; i >= 0; i -= 1) {
         if (SDL_GetAtomicInt(&renderer->texturesToDestroy[i]->referenceCount) == 0) {
             VULKAN_INTERNAL_DestroyTexture(
@@ -10672,6 +11057,11 @@ static void VULKAN_INTERNAL_CleanCommandBuffer(
         (void)SDL_AtomicDecRef(&commandBuffer->usedFramebuffers[i]->referenceCount);
     }
     commandBuffer->usedFramebufferCount = 0;
+
+    for (Sint32 i = 0; i < commandBuffer->usedBindlessTableCount; i += 1) {
+        (void)SDL_AtomicDecRef(&commandBuffer->usedBindlessTables[i]->referenceCount);
+    }
+    commandBuffer->usedBindlessTableCount = 0;
 
     // Reset presentation data
 
@@ -11248,7 +11638,11 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
             }
 
             VULKAN_INTERNAL_ReleaseBuffer(renderer, currentRegion->vulkanBuffer);
-        } else if (!currentRegion->isBuffer && !currentRegion->vulkanTexture->markedForDestroy) {
+        } else if (!currentRegion->isBuffer && !currentRegion->vulkanTexture->markedForDestroy &&
+                   SDL_GetAtomicInt(&currentRegion->vulkanTexture->bindlessReferences) == 0) {
+            // Registered textures stay put: their descriptors may be read by
+            // pending work and cannot be rewritten. Registration takes
+            // allocatorLock, so the count cannot change during this pass.
             VulkanTexture *newTexture = VULKAN_INTERNAL_CreateTexture(
                 renderer,
                 &currentRegion->vulkanTexture->container->header.info);
@@ -11401,7 +11795,7 @@ static inline Uint8 CheckDeviceExtensions(
         supports->ext = 1;                   \
     }
         CHECK(KHR_swapchain)
-        else CHECK(KHR_maintenance1) else CHECK(KHR_driver_properties) else CHECK(KHR_portability_subset) else CHECK(MSFT_layered_driver) else CHECK(EXT_texture_compression_astc_hdr)
+        else CHECK(KHR_maintenance1) else CHECK(KHR_driver_properties) else CHECK(KHR_portability_subset) else CHECK(MSFT_layered_driver) else CHECK(EXT_texture_compression_astc_hdr) else CHECK(KHR_maintenance3) else CHECK(EXT_descriptor_indexing)
 #undef CHECK
     }
 
@@ -11417,7 +11811,9 @@ static inline Uint32 GetDeviceExtensionCount(VulkanExtensions *supports)
         supports->KHR_driver_properties +
         supports->KHR_portability_subset +
         supports->MSFT_layered_driver +
-        supports->EXT_texture_compression_astc_hdr);
+        supports->EXT_texture_compression_astc_hdr +
+        supports->KHR_maintenance3 +
+        supports->EXT_descriptor_indexing);
 }
 
 static inline void CreateDeviceExtensionArray(
@@ -11435,6 +11831,8 @@ static inline void CreateDeviceExtensionArray(
     CHECK(KHR_portability_subset)
     CHECK(MSFT_layered_driver)
     CHECK(EXT_texture_compression_astc_hdr)
+    CHECK(KHR_maintenance3)
+    CHECK(EXT_descriptor_indexing)
 #undef CHECK
 }
 
@@ -12609,6 +13007,145 @@ static Uint8 VULKAN_INTERNAL_DeterminePhysicalDevice(VulkanRenderer *renderer, V
     return 1;
 }
 
+// Bindless tables use descriptor indexing. SDL's default instance targets
+// Vulkan 1.0, so this uses VK_EXT_descriptor_indexing, which needs
+// VK_KHR_get_physical_device_properties2 on the instance and
+// VK_KHR_maintenance3 on the device. Unsupported devices still get a working
+// SDL device; only table creation reports the reason.
+static void VULKAN_INTERNAL_DetermineBindlessTableSupport(VulkanRenderer *renderer)
+{
+    VkPhysicalDeviceDescriptorIndexingFeatures indexingFeatures;
+    VkPhysicalDeviceFeatures2 deviceFeatures;
+    VkPhysicalDeviceDescriptorIndexingProperties indexingProperties;
+    VkPhysicalDeviceProperties2 deviceProperties;
+    const char *reason = NULL;
+
+    if (!renderer->supports.EXT_descriptor_indexing || !renderer->supports.KHR_maintenance3) {
+        reason = "VK_EXT_descriptor_indexing or VK_KHR_maintenance3 is not supported";
+    } else if (!renderer->supportsPhysicalDeviceProperties2 ||
+               renderer->vkGetPhysicalDeviceFeatures2KHR == NULL ||
+               renderer->vkGetPhysicalDeviceProperties2KHR == NULL) {
+        reason = "VK_KHR_get_physical_device_properties2 is not supported";
+    }
+
+    if (reason == NULL) {
+        SDL_zero(indexingFeatures);
+        indexingFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+        SDL_zero(deviceFeatures);
+        deviceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        deviceFeatures.pNext = &indexingFeatures;
+        renderer->vkGetPhysicalDeviceFeatures2KHR(renderer->physicalDevice, &deviceFeatures);
+
+        if (!indexingFeatures.runtimeDescriptorArray) {
+            reason = "runtimeDescriptorArray is not supported";
+        } else if (!indexingFeatures.shaderSampledImageArrayNonUniformIndexing) {
+            reason = "shaderSampledImageArrayNonUniformIndexing is not supported";
+        } else if (!indexingFeatures.descriptorBindingPartiallyBound) {
+            reason = "descriptorBindingPartiallyBound is not supported";
+        } else if (!indexingFeatures.descriptorBindingSampledImageUpdateAfterBind) {
+            reason = "descriptorBindingSampledImageUpdateAfterBind is not supported";
+        } else if (!indexingFeatures.descriptorBindingUpdateUnusedWhilePending) {
+            reason = "descriptorBindingUpdateUnusedWhilePending is not supported";
+        } else if (!indexingFeatures.descriptorBindingVariableDescriptorCount) {
+            reason = "descriptorBindingVariableDescriptorCount is not supported";
+        }
+    }
+
+    Uint64 capacity = 0;
+    if (reason == NULL) {
+        SDL_zero(indexingProperties);
+        indexingProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+        SDL_zero(deviceProperties);
+        deviceProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        deviceProperties.pNext = &indexingProperties;
+        renderer->vkGetPhysicalDeviceProperties2KHR(renderer->physicalDevice, &deviceProperties);
+
+        /* An update-after-bind layout counts against these limits together
+         * with every other set layout in the pipeline layout, so reserve SDL's
+         * largest per-stage bindings: combined samplers and storage textures
+         * (both sampled images), plus storage and uniform buffers and colour
+         * targets for the per-stage resource limit. Vertex and fragment sets
+         * share the per-set limits.
+         */
+        const Sint64 stageImages = MAX_TEXTURE_SAMPLERS_PER_STAGE + MAX_STORAGE_TEXTURES_PER_STAGE;
+        const Sint64 stageResources = stageImages + MAX_STORAGE_BUFFERS_PER_STAGE + MAX_UNIFORM_BUFFERS_PER_STAGE + MAX_COLOR_TARGET_BINDINGS;
+        Sint64 limit = SDL_GPU_VULKAN_BINDLESS_CAPACITY_LIMIT;
+        limit = SDL_min(limit, (Sint64)indexingProperties.maxPerStageDescriptorUpdateAfterBindSampledImages - stageImages);
+        limit = SDL_min(limit, (Sint64)indexingProperties.maxDescriptorSetUpdateAfterBindSampledImages - 2 * stageImages);
+        limit = SDL_min(limit, (Sint64)indexingProperties.maxPerStageUpdateAfterBindResources - stageResources);
+        limit = SDL_min(limit, (Sint64)indexingProperties.maxUpdateAfterBindDescriptorsInAllPools - 1);
+
+        if (deviceProperties.properties.limits.maxBoundDescriptorSets < 5) {
+            reason = "fewer than five descriptor sets can be bound";
+        } else if (indexingProperties.maxPerStageDescriptorUpdateAfterBindSamplers < MAX_TEXTURE_SAMPLERS_PER_STAGE + 1 ||
+                   indexingProperties.maxDescriptorSetUpdateAfterBindSamplers < 2 * MAX_TEXTURE_SAMPLERS_PER_STAGE + 1) {
+            reason = "update-after-bind sampler limits are too low";
+        } else if (limit <= 0) {
+            reason = "update-after-bind sampled image limits are too low";
+        } else {
+            capacity = (Uint64)limit;
+        }
+    }
+
+    renderer->supportsBindlessTables = (reason == NULL);
+    renderer->bindlessTableUnsupportedReason = reason;
+    renderer->bindlessTableMaxCapacity = (Uint32)capacity;
+
+    if (!renderer->supportsBindlessTables) {
+        // Leave both extensions disabled; nothing else in SDL uses them.
+        renderer->supports.EXT_descriptor_indexing = 0;
+        renderer->supports.KHR_maintenance3 = 0;
+        SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "Vulkan: bindless tables unavailable: %s", reason);
+    }
+}
+
+static bool VULKAN_INTERNAL_CreateBindlessTableLayout(VulkanRenderer *renderer)
+{
+    VkDescriptorSetLayoutBinding bindings[2];
+    VkDescriptorBindingFlags bindingFlags[2];
+    VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlagsCreateInfo;
+    VkDescriptorSetLayoutCreateInfo layoutCreateInfo;
+
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bindings[0].pImmutableSamplers = NULL;
+    bindingFlags[0] = 0;
+
+    // The variable-count array must be the highest binding. Each table sizes it
+    // at allocation, and its slots are written while the set is in use.
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    bindings[1].descriptorCount = renderer->bindlessTableMaxCapacity;
+    bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bindings[1].pImmutableSamplers = NULL;
+    bindingFlags[1] =
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+        VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+        VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+
+    bindingFlagsCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+    bindingFlagsCreateInfo.pNext = NULL;
+    bindingFlagsCreateInfo.bindingCount = SDL_arraysize(bindingFlags);
+    bindingFlagsCreateInfo.pBindingFlags = bindingFlags;
+
+    layoutCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    layoutCreateInfo.pNext = &bindingFlagsCreateInfo;
+    layoutCreateInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+    layoutCreateInfo.bindingCount = SDL_arraysize(bindings);
+    layoutCreateInfo.pBindings = bindings;
+
+    VkResult vulkanResult = renderer->vkCreateDescriptorSetLayout(
+        renderer->logicalDevice,
+        &layoutCreateInfo,
+        NULL,
+        &renderer->bindlessTableLayout);
+    CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateDescriptorSetLayout, false);
+    return true;
+}
+
 static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
     VulkanRenderer *renderer,
     VulkanFeatures *features)
@@ -12648,6 +13185,9 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         features->desiredVulkan10DeviceFeatures.multiDrawIndirect = VK_TRUE;
         renderer->supportsMultiDrawIndirect = true;
     }
+
+    // Before the extension list is built: unsupported devices skip both extensions.
+    VULKAN_INTERNAL_DetermineBindlessTableSupport(renderer);
 
     // creating the logical device
 
@@ -12757,6 +13297,33 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         deviceCreateInfo.pEnabledFeatures = &features->desiredVulkan10DeviceFeatures;
     }
 
+    VkPhysicalDeviceDescriptorIndexingFeatures indexingFeatures;
+    if (renderer->supportsBindlessTables) {
+        if (features->usesCustomVulkanOptions && minor > 1) {
+            // The chain already holds VkPhysicalDeviceVulkan12Features, which
+            // must not be combined with the extension's feature struct.
+            VkPhysicalDeviceVulkan12Features *vk12 = &features->desiredVulkan12DeviceFeatures;
+            vk12->descriptorIndexing = VK_TRUE;
+            vk12->runtimeDescriptorArray = VK_TRUE;
+            vk12->shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+            vk12->descriptorBindingPartiallyBound = VK_TRUE;
+            vk12->descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+            vk12->descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+            vk12->descriptorBindingVariableDescriptorCount = VK_TRUE;
+        } else {
+            SDL_zero(indexingFeatures);
+            indexingFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+            indexingFeatures.runtimeDescriptorArray = VK_TRUE;
+            indexingFeatures.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+            indexingFeatures.descriptorBindingPartiallyBound = VK_TRUE;
+            indexingFeatures.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+            indexingFeatures.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+            indexingFeatures.descriptorBindingVariableDescriptorCount = VK_TRUE;
+            indexingFeatures.pNext = (void *)deviceCreateInfo.pNext;
+            deviceCreateInfo.pNext = &indexingFeatures;
+        }
+    }
+
     vulkanResult = renderer->vkCreateDevice(
         renderer->physicalDevice,
         &deviceCreateInfo,
@@ -12779,6 +13346,12 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
         renderer->queueFamilyIndex,
         0,
         &renderer->unifiedQueue);
+
+    if (renderer->supportsBindlessTables && !VULKAN_INTERNAL_CreateBindlessTableLayout(renderer)) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Vulkan: bindless tables disabled: %s", SDL_GetError());
+        renderer->supportsBindlessTables = false;
+        renderer->bindlessTableUnsupportedReason = "the descriptor set layout could not be created";
+    }
 
     return 1;
 }
@@ -13228,6 +13801,12 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
     renderer->framebuffersToDestroy = SDL_malloc(
         sizeof(VulkanFramebuffer *) *
         renderer->framebuffersToDestroyCapacity);
+
+    renderer->bindlessTablesToDestroyCapacity = 16;
+    renderer->bindlessTablesToDestroyCount = 0;
+    renderer->bindlessTablesToDestroy = SDL_malloc(
+        sizeof(VulkanBindlessTable *) *
+        renderer->bindlessTablesToDestroyCapacity);
 
     // Defrag state
 

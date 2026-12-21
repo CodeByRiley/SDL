@@ -78,6 +78,7 @@ typedef struct RenderPass
     bool fragment_sampler_bound[MAX_TEXTURE_SAMPLERS_PER_STAGE];
     bool fragment_storage_texture_bound[MAX_STORAGE_TEXTURES_PER_STAGE];
     bool fragment_storage_buffer_bound[MAX_STORAGE_BUFFERS_PER_STAGE];
+    bool bindless_table_bound;
 } RenderPass;
 
 typedef struct CommandBufferCommonHeader
@@ -112,7 +113,16 @@ typedef struct GraphicsPipelineCommonHeader
     Uint32 num_fragment_storage_textures;
     Uint32 num_fragment_storage_buffers;
     Uint32 num_fragment_uniform_buffers;
+
+    bool uses_bindless_table;
 } GraphicsPipelineCommonHeader;
+
+// Every backend table struct begins with this header. SDL_gpu.c sets device.
+typedef struct BindlessTableCommonHeader
+{
+    SDL_GPUDevice *device;
+    Uint32 capacity;
+} BindlessTableCommonHeader;
 
 typedef struct ComputePipelineCommonHeader
 {
@@ -1115,6 +1125,31 @@ struct SDL_GPUDevice
         SDL_GPUTextureFormat format,
         SDL_GPUSampleCount desiredSampleCount);
 
+    // Bindless tables (EmbersWake). Backends without support return 0 or
+    // failure from the first three with an SDL error set.
+
+    Uint32 (*GetBindlessTableMaxCapacity)(
+        SDL_GPURenderer *driverData);
+
+    SDL_GPUBindlessTable *(*CreateBindlessTable)(
+        SDL_GPURenderer *driverData,
+        Uint32 capacity,
+        SDL_GPUSampler *sampler);
+
+    bool (*SetBindlessTexture)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUBindlessTable *table,
+        Uint32 index,
+        SDL_GPUTexture *texture);
+
+    void (*ReleaseBindlessTable)(
+        SDL_GPURenderer *driverData,
+        SDL_GPUBindlessTable *table);
+
+    void (*BindBindlessTable)(
+        SDL_GPUCommandBuffer *commandBuffer,
+        SDL_GPUBindlessTable *table);
+
     // Opaque pointer for the Driver
     SDL_GPURenderer *driverData;
 
@@ -1218,7 +1253,12 @@ struct SDL_GPUDevice
     ASSIGN_DRIVER_FUNC(QueryFence, name)                    \
     ASSIGN_DRIVER_FUNC(ReleaseFence, name)                  \
     ASSIGN_DRIVER_FUNC(SupportsTextureFormat, name)         \
-    ASSIGN_DRIVER_FUNC(SupportsSampleCount, name)
+    ASSIGN_DRIVER_FUNC(SupportsSampleCount, name)           \
+    ASSIGN_DRIVER_FUNC(GetBindlessTableMaxCapacity, name)   \
+    ASSIGN_DRIVER_FUNC(CreateBindlessTable, name)           \
+    ASSIGN_DRIVER_FUNC(SetBindlessTexture, name)            \
+    ASSIGN_DRIVER_FUNC(ReleaseBindlessTable, name)          \
+    ASSIGN_DRIVER_FUNC(BindBindlessTable, name)
 
 typedef struct SDL_GPUBootstrap
 {

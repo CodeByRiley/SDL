@@ -1488,6 +1488,58 @@ static MetalTexture *METAL_INTERNAL_CreateTexture(
     return metalTexture;
 }
 
+// Bindless tables are implemented only by the Vulkan backend.
+
+static Uint32 METAL_GetBindlessTableMaxCapacity(
+    SDL_GPURenderer *driverData)
+{
+    (void)driverData;
+    SDL_SetError("Bindless texture tables are not supported by the Metal GPU backend");
+    return 0;
+}
+
+static SDL_GPUBindlessTable *METAL_CreateBindlessTable(
+    SDL_GPURenderer *driverData,
+    Uint32 capacity,
+    SDL_GPUSampler *sampler)
+{
+    (void)driverData;
+    (void)capacity;
+    (void)sampler;
+    SDL_SetError("Bindless texture tables are not supported by the Metal GPU backend");
+    return NULL;
+}
+
+static bool METAL_SetBindlessTexture(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBindlessTable *table,
+    Uint32 index,
+    SDL_GPUTexture *texture)
+{
+    (void)driverData;
+    (void)table;
+    (void)index;
+    (void)texture;
+    return SDL_SetError("Bindless texture tables are not supported by the Metal GPU backend");
+}
+
+// No table can exist on this backend, so there is nothing to release or bind.
+static void METAL_ReleaseBindlessTable(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBindlessTable *table)
+{
+    (void)driverData;
+    (void)table;
+}
+
+static void METAL_BindBindlessTable(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUBindlessTable *table)
+{
+    (void)commandBuffer;
+    (void)table;
+}
+
 static bool METAL_SupportsSampleCount(
     SDL_GPURenderer *driverData,
     SDL_GPUTextureFormat format,

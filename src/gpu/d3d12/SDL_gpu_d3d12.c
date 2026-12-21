@@ -8742,6 +8742,60 @@ static bool D3D12_SupportsTextureFormat(
     return true;
 }
 
+// Bindless tables are implemented only by the Vulkan backend. A Direct3D 12
+// implementation would place the table in the shader-visible CBV/SRV/UAV heap
+// and add a descriptor table for space4 to bindless root signatures.
+
+static Uint32 D3D12_GetBindlessTableMaxCapacity(
+    SDL_GPURenderer *driverData)
+{
+    (void)driverData;
+    SDL_SetError("Bindless texture tables are not supported by the Direct3D 12 GPU backend");
+    return 0;
+}
+
+static SDL_GPUBindlessTable *D3D12_CreateBindlessTable(
+    SDL_GPURenderer *driverData,
+    Uint32 capacity,
+    SDL_GPUSampler *sampler)
+{
+    (void)driverData;
+    (void)capacity;
+    (void)sampler;
+    SDL_SetError("Bindless texture tables are not supported by the Direct3D 12 GPU backend");
+    return NULL;
+}
+
+static bool D3D12_SetBindlessTexture(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBindlessTable *table,
+    Uint32 index,
+    SDL_GPUTexture *texture)
+{
+    (void)driverData;
+    (void)table;
+    (void)index;
+    (void)texture;
+    return SDL_SetError("Bindless texture tables are not supported by the Direct3D 12 GPU backend");
+}
+
+// No table can exist on this backend, so there is nothing to release or bind.
+static void D3D12_ReleaseBindlessTable(
+    SDL_GPURenderer *driverData,
+    SDL_GPUBindlessTable *table)
+{
+    (void)driverData;
+    (void)table;
+}
+
+static void D3D12_BindBindlessTable(
+    SDL_GPUCommandBuffer *commandBuffer,
+    SDL_GPUBindlessTable *table)
+{
+    (void)commandBuffer;
+    (void)table;
+}
+
 static bool D3D12_SupportsSampleCount(
     SDL_GPURenderer *driverData,
     SDL_GPUTextureFormat format,
